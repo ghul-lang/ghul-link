@@ -229,7 +229,7 @@ namespace Link is
                 if type == 22 /\ symbol.thread_entry < 0 then
                     symbol.thread_entry = _table_entries.count
                     _table_entries.add((symbol, true))
-                elif is_table_entry(type) /\ symbol.address_entry < 0 /\ !can_relax(input.bytes, input.sections, at, type, relocations) then
+                elif is_table_entry(type) /\ symbol.address_entry < 0 then
                     symbol.address_entry = _table_entries.count
                     _table_entries.add((symbol, false))
                 fi
@@ -246,11 +246,6 @@ namespace Link is
         si
 
         is_table_entry(type: int) -> bool static => type == 9 \/ type == 41 \/ type == 42
-
-        // An instruction that loads an address from the table can compute it
-        // instead. That needs the instruction's bytes, which only the
-        // writing step has at hand, so every such symbol has an entry.
-        can_relax(bytes: ARRAY[ubyte], sections: LIST[SECTION], at: int, type: int, relocations: int) -> bool static => false
 
         // layout
 
@@ -412,13 +407,11 @@ namespace Link is
 
             image = IMAGE(headers + (_outputs.count + 4) * 64)
 
-            let padding = 0xCC
-
             for output in _outputs do
                 if !output.is_empty then
                     if output.flags & EXECUTABLE != 0 /\ output.name =~ ".text" then
                         for i in 0..output.size do
-                            image.write_8(output.offset + i, padding)
+                            image.write_8(output.offset + i, 0xCC)
                         od
                     fi
 
@@ -590,7 +583,7 @@ namespace Link is
 
             for i in 0..count do
                 let r = relocations + i * 24
-                let where_ = cast int(read_64(bytes, r)) - skipped
+                let from_start = cast int(read_64(bytes, r)) - skipped
                 let type = read_32(bytes, r + 8)
                 let symbol = input.symbols[read_32(bytes, r + 12)]
                 let addend = read_64(bytes, r + 16)
@@ -607,8 +600,8 @@ namespace Link is
                         long(symbol.output_address) + addend
                     fi
 
-                let at = offset + where_
-                let place = long(address + where_)
+                let at = offset + from_start
+                let place = long(address + from_start)
 
                 case type
                 when 0 then
