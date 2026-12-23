@@ -54,11 +54,11 @@ namespace Link is
                 if length == 0 then
                     return
                 elif length == -1 then
-                    throw LINK_EXCEPTION("{section.input.path}: 64-bit unwind records are not supported")
+                    throw LinkException("{section.input.path}: 64-bit unwind records are not supported")
                 fi
 
                 if length < 4 \/ length > end - at - 4 then
-                    throw LINK_EXCEPTION("{section.input.path} is damaged: a record goes past the end of the unwind table")
+                    throw LinkException("{section.input.path} is damaged: a record goes past the end of the unwind table")
                 fi
 
                 let next = at + 4 + length
@@ -75,18 +75,16 @@ namespace Link is
                     _check_header(record)
                     headers[at] = _known_header(record)
                 else
-                    let header: UNWIND_RECORD mut
-
-                    if !headers.try_get_value(at + 4 - header_distance, header ref) then
-                        throw LINK_EXCEPTION("{section.input.path} is damaged: a record in the unwind table doesn't have a header")
+                    if !headers.contains_key(at + 4 - header_distance) then
+                        throw LinkException("{section.input.path} is damaged: a record in the unwind table doesn't have a header")
                     fi
 
                     // The first relocation gives the function.
                     if record.relocation_count == 0 \/ cast int(read_64(bytes, first)) != at + 8 - section.start then
-                        throw LINK_EXCEPTION("{section.input.path}: a record in the unwind table doesn't name its function with a relocation, which is not supported")
+                        throw LinkException("{section.input.path}: a record in the unwind table doesn't name its function with a relocation, which is not supported")
                     fi
 
-                    record.symbol(0).section?.add_frame(FRAME(record, header))
+                    record.symbol(0).section?.add_frame(FRAME(record, headers[at + 4 - header_distance]))
                 fi
 
                 at = next
@@ -125,7 +123,7 @@ namespace Link is
             od
 
             if !is_distance \/ at > end then
-                throw LINK_EXCEPTION("{record.input.path}: the unwind table is in a form that is not supported")
+                throw LinkException("{record.input.path}: the unwind table is in a form that is not supported")
             fi
         si
 
@@ -187,6 +185,7 @@ namespace Link is
                 entries.add((start, table.address + at))
             od
 
+            // Only damaged input has two frames for one address: those stay in table order.
             entries.sort(compare_entries)
 
             // Version 1; the table's address as a distance, the count as
@@ -205,5 +204,6 @@ namespace Link is
         si
     si
 
-    compare_entries(a: (function: int, frame: int), b: (function: int, frame: int)) -> int => a.function - b.function
+    compare_entries(a: (function: int, frame: int), b: (function: int, frame: int)) -> int =>
+        if a.function != b.function then a.function <> b.function else a.frame <> b.frame fi
 si

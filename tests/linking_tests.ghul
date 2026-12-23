@@ -123,4 +123,19 @@ a_weak_symbol_gives_way_to_a_strong_one() is
     assert status_of([caller.bytes(), weak.bytes()]) == 1
 si
 
+@test()
+functions_that_run_first_keep_their_order() is
+    let program = exit_with(0)
+    let numbers = [(".init_array", 1), (".init_array.20", 2), (".init_array", 3), (".init_array.3", 4), (".init_array.20", 5)]
+
+    for (name, value) in numbers do
+        program.section(name, 14, 3, [value, 0, 0, 0, 0, 0, 0, 0])
+    od
+
+    let bytes = link_all(long(Link.BASE), [program.bytes()])
+    let expected = [4, 2, 5, 1, 3] |> flat_map(v => [v, 0, 0, 0, 0, 0, 0, 0]) |> ARRAY()
+
+    assert 0..bytes.count - expected.count |> any(at => 0..expected.count |> all(i => int(bytes[at + i]) == expected[i]))
+si
+
 contains_text(text: string, part: string) -> bool => text.contains(part)

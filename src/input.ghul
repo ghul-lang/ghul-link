@@ -4,7 +4,7 @@ namespace Link is
     use Collections.LIST
     use Collections.MAP
 
-    enum SECTION_TYPE is
+    enum SectionType is
         SYMBOLS = 2,
         RELOCATIONS = 4,
         RELOCATIONS_WITHOUT_ADDENDS = 9,
@@ -67,7 +67,7 @@ namespace Link is
         is_allocated: bool => flags & ALLOCATED != 0
 
         /// Whether the section is zeros that the file doesn't hold.
-        is_empty: bool => type == cast int(SECTION_TYPE.EMPTY)
+        is_empty: bool => type == cast int(SectionType.EMPTY)
 
         is_debugging: bool => !is_allocated /\ type == 1 /\ name.starts_with(PREFIXES.debug)
 
@@ -123,14 +123,14 @@ namespace Link is
             let bytes = archive.bytes
 
             if offset < 8 \/ offset > bytes.count - 60 \/ bytes[offset + 58] != 0x60`ub then
-                throw LINK_EXCEPTION("{archive.path} is damaged: its index gives {offset} as the place of a member")
+                throw LinkException("{archive.path} is damaged: its index gives {offset} as the place of a member")
             fi
 
             let size = _read_size(bytes, offset + 48)
             let start = offset + 60
 
             if size < 0 \/ size > bytes.count - start then
-                throw LINK_EXCEPTION("{archive.path} is damaged: the member at {offset} goes past the end of the file")
+                throw LinkException("{archive.path} is damaged: the member at {offset} goes past the end of the file")
             fi
 
             return OBJECT_FILE("{archive.path}({_name})", bytes, start, size)
@@ -138,7 +138,7 @@ namespace Link is
 
         _name: string is
             let text = Text.Encoding.utf8.get_string(archive.bytes, offset, 16).trim()
-            let place: int mut
+            let place mut = 0
 
             // A longer name is in a table, and this gives its place there.
             if text.starts_with("/") /\ int.try_parse(text.substring(1), place ref) then
@@ -150,7 +150,7 @@ namespace Link is
 
         // A size is decimal digits, padded with spaces to ten characters.
         _read_size(bytes: ARRAY[ubyte], at: int) -> int is
-            let size: int mut
+            let size mut = 0
 
             return if int.try_parse(Text.Encoding.utf8.get_string(bytes, at, 10).trim(), size ref) then size else -1 fi
         si
@@ -185,16 +185,16 @@ namespace Link is
             let table = 8 + 60
 
             if bytes.count < table + 4 \/ !(Text.Encoding.utf8.get_string(bytes, 8, 16).trim() =~ "/") then
-                throw LINK_EXCEPTION("{path} doesn't have an index of its symbols that can be read: run ranlib on it")
+                throw LinkException("{path} doesn't have an index of its symbols that can be read: run ranlib on it")
             fi
 
             let count = read_big_32(bytes, table)
 
             if count < 0 \/ count > (bytes.count - table - 4) / 4 then
-                throw LINK_EXCEPTION("{path} is damaged: its index doesn't fit in the file")
+                throw LinkException("{path} is damaged: its index doesn't fit in the file")
             fi
 
-            let index_size: int mut
+            let index_size mut = 0
 
             if int.try_parse(Text.Encoding.utf8.get_string(bytes, 8 + 48, 10).trim(), index_size ref) /\ index_size >= 0 /\ index_size < bytes.count - table then
                 let next = table + index_size + index_size % 2
@@ -222,7 +222,8 @@ namespace Link is
         si
     si
 
-    class LINK_EXCEPTION(message: string): Ghul.Exception is
+    /// What the linker throws for input it can't link, with a message that names the input.
+    class LinkException(message: string): Ghul.Exception is
         super(message)
     si
 
@@ -252,28 +253,28 @@ namespace Link is
             _check_relocations()
         si
 
-        _damaged(what: string) -> LINK_EXCEPTION => LINK_EXCEPTION("{path} is damaged: {what}")
+        _damaged(what: string) -> LinkException => LinkException("{path} is damaged: {what}")
 
-        _unsupported(what: string) -> LINK_EXCEPTION => LINK_EXCEPTION("{path}: {what}, which is not supported")
+        _unsupported(what: string) -> LinkException => LinkException("{path}: {what}, which is not supported")
 
         _check_header() is
             if size >= 4 /\ read_16(bytes, base) == 0x4342 /\ read_16(bytes, base + 2) == 0xDEC0 then
-                throw LINK_EXCEPTION("{path} is LLVM bitcode, not an object")
+                throw LinkException("{path} is LLVM bitcode, not an object")
             fi
 
             if size < 64 \/ read_32(bytes, base) != 0x464C_457F then
-                throw LINK_EXCEPTION("{path} isn't an ELF object or an archive")
+                throw LinkException("{path} isn't an ELF object or an archive")
             fi
 
             if bytes[base + 4] != 2ub \/ bytes[base + 5] != 1ub \/ read_16(bytes, base + 18) != 62 then
-                throw LINK_EXCEPTION("{path} is for another processor: only x86-64 is supported")
+                throw LinkException("{path} is for another processor: only x86-64 is supported")
             fi
 
             case read_16(bytes, base + 16)
             when 1 then
-            when 2 then throw LINK_EXCEPTION("{path} is an executable, not an object")
-            when 3 then throw LINK_EXCEPTION("{path} is a shared library or an executable: only objects and archives can be linked")
-            else throw LINK_EXCEPTION("{path} isn't an object")
+            when 2 then throw LinkException("{path} is an executable, not an object")
+            when 3 then throw LinkException("{path} is a shared library or an executable: only objects and archives can be linked")
+            else throw LinkException("{path} isn't an object")
             esac
         si
 
@@ -336,15 +337,15 @@ namespace Link is
 
                 sections.add(section)
 
-                if section.type == cast int(SECTION_TYPE.SYMBOLS) then
+                if section.type == cast int(SectionType.SYMBOLS) then
                     _symbol_table = section
-                elif section.type == cast int(SECTION_TYPE.SYMBOL_INDICES) then
+                elif section.type == cast int(SectionType.SYMBOL_INDICES) then
                     _symbol_indices = section
                 fi
             od
 
             for section in sections do
-                if section.type == cast int(SECTION_TYPE.RELOCATIONS) then
+                if section.type == cast int(SectionType.RELOCATIONS) then
                     let target = _section(section.info, "a table of relocations")
 
                     if target.relocation_count > 0 then
@@ -353,7 +354,7 @@ namespace Link is
 
                     target.relocations = section.start
                     target.relocation_count = section.size / 24
-                elif section.type == cast int(SECTION_TYPE.RELOCATIONS_WITHOUT_ADDENDS) then
+                elif section.type == cast int(SectionType.RELOCATIONS_WITHOUT_ADDENDS) then
                     throw _unsupported("{section.name} has relocations without addends")
                 fi
             od
@@ -365,7 +366,7 @@ namespace Link is
             let length = read_64(bytes, h + 32)
             let alignment = read_64(bytes, h + 48)
             let entry_size = read_64(bytes, h + 56)
-            let is_empty = type == cast int(SECTION_TYPE.EMPTY) \/ type == 0
+            let is_empty = type == cast int(SectionType.EMPTY) \/ type == 0
 
             // The first section stands for no section, and its size can be the number of sections.
             let start = _place(h + 24, if is_empty then 0L else length fi, "one of its sections")
@@ -451,7 +452,7 @@ namespace Link is
         _drop_duplicate_groups(linker: LINKER) is
             for group in sections do
                 // Only a group marked COMDAT is one of several copies.
-                if group.type == cast int(SECTION_TYPE.GROUP) /\ group.size >= 4 /\ read_32(bytes, group.start) == 1 then
+                if group.type == cast int(SectionType.GROUP) /\ group.size >= 4 /\ read_32(bytes, group.start) == 1 then
                     let symbols = _section(group.link, "a group")
 
                     if group.info < 0 \/ group.info >= symbols.size / 24 then
@@ -532,7 +533,7 @@ namespace Link is
                         if !symbol.is_defined \/ (symbol.is_weak /\ binding != 2) then
                             _define(symbol, section, at, info & 15, binding == 2)
                         elif binding != 2 /\ !symbol.is_weak then
-                            throw LINK_EXCEPTION("{name} is defined twice, the second time in {path}")
+                            throw LinkException("{name} is defined twice, the second time in {path}")
                         fi
                     elif binding != 2 then
                         linker.require(symbol)

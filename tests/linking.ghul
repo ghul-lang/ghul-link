@@ -2,7 +2,7 @@ use default
 
 /// Links objects and archives held in memory, named a.o, b.o and so on.
 link_all(base: long, inputs: ARRAY[ubyte][]) -> ARRAY[ubyte] is
-    let linker = Link.LINKER(true, false, base)
+    let linker = Link.LINKER(true, base)
 
     for (at, input) in inputs |> index() do
         linker.add("{char(int('a') + at)}.o", input)
@@ -15,7 +15,7 @@ si
 failure(inputs: ARRAY[ubyte][]) -> string? => failure_at(long(Link.BASE), inputs)
 
 failure_at(base: long, inputs: ARRAY[ubyte][]) -> string? =>
-    Testing.caught[Link.LINK_EXCEPTION](() is link_all(base, inputs) si)?.message
+    Testing.caught[Link.LinkException](() is link_all(base, inputs) si)?.message
 
 /// Links and runs a program, and returns its exit status.
 status_of(inputs: ARRAY[ubyte][]) -> int => status_at(long(Link.BASE), inputs)

@@ -5,17 +5,23 @@ namespace Link is
     use Collections.MAP
     use Collections.SET
 
-    use IO.Std.write_line
-
     // Where the executable is laid out, and where it is loaded if nothing else is asked for.
     BASE: int => 0x20_0000
     PAGE: int => 4096
 
     /// Links objects and archives into a static x86-64 Linux executable.
     ///
-    /// - base: the address it is loaded at, a multiple of 4096. Code that isn't
-    ///   position independent needs one in the first 2 GB
-    class LINKER(merge: bool, show_times: bool, base: long) is
+    /// Add each object and archive, then call `finish` once. The same input always gives
+    /// the same bytes. A linker makes one executable: make another for the next.
+    ///
+    /// - merge: keep one copy of each repeated string and constant
+    /// - base: the address it is loaded at, a multiple of 4096 of at most 0x7FFF_0000_0000.
+    ///   Code that isn't position independent needs one in the first 2 GB
+    class LINKER(merge: bool, base: long) is
+        /// If it is set, called after each step with the step's name and how long it took,
+        /// in milliseconds.
+        on_step: ((string, long) -> void)? public
+
         groups: SET[NAME]
         image: IMAGE
 
@@ -49,28 +55,28 @@ namespace Link is
                 add(path, _read(path))
             od
 
-            _time("read and resolve")
+            _finish_step("read and resolve")
 
             let bytes = finish()
 
             try
                 IO.File.write_all_bytes(output, bytes)
             catch e: IO.IOException
-                throw LINK_EXCEPTION("can't write {output}: {e.message}")
+                throw LinkException("can't write {output}: {e.message}")
             yrt
 
             if set_mode(output, 0x1ED) != 0 then
-                throw LINK_EXCEPTION("can't make {output} executable")
+                throw LinkException("can't make {output} executable")
             fi
 
-            _time("save")
+            _finish_step("save")
         si
 
         _read(path: string) -> ARRAY[ubyte] is
             try
                 return IO.File.read_all_bytes(path)
             catch e: IO.IOException
-                throw LINK_EXCEPTION("can't read {path}: {e.message}")
+                throw LinkException("can't read {path}: {e.message}")
             yrt
         si
 
@@ -78,20 +84,20 @@ namespace Link is
         finish() -> ARRAY[ubyte] is
             _define_edges()
             _mark_reached()
-            _time("find what is reached")
+            _finish_step("find what is reached")
 
             _lay_out()
-            _time("lay out")
+            _finish_step("lay out")
 
             _write()
-            _time("write and relocate")
+            _finish_step("write and relocate")
 
             return image.bytes |> ARRAY()
         si
 
-        _time(step: string) is
-            if show_times then
-                write_line("{_clock.elapsed_milliseconds,7} ms  {step}")
+        _finish_step(step: string) is
+            if let report = on_step then
+                report(step, _clock.elapsed_milliseconds)
                 _clock = Time.Stopwatch.start_new()
             fi
         si
@@ -105,7 +111,7 @@ namespace Link is
             let magic = if bytes.count >= 8 then Text.Encoding.utf8.get_string(bytes, 0, 8) else "" fi
 
             if magic =~ "!<thin>\n" then
-                throw LINK_EXCEPTION("{path} is a thin archive, which is not supported")
+                throw LinkException("{path} is a thin archive, which is not supported")
             elif magic =~ "!<arch>\n" then
                 ARCHIVE(path, bytes).read_index((name, member) is
                     let symbol = symbol_named(name)
@@ -131,13 +137,12 @@ namespace Link is
         si
 
         symbol_named(name: NAME) -> SYMBOL is
-            let result: SYMBOL mut
-
-            if !_symbols.try_get_value(name, result ref) then
-                result = SYMBOL(name)
-                _symbols[name] = result
+            if _symbols.contains_key(name) then
+                return _symbols[name]
             fi
 
+            let result = SYMBOL(name)
+            _symbols[name] = result
             return result
         si
 
@@ -171,9 +176,13 @@ namespace Link is
 
         _define_edges() is
             let edge = (name: string, find: () -> int) is
-                let symbol: SYMBOL mut
+                if !_symbols.contains_key(NAME.from(name)) then
+                    return
+                fi
 
-                if _symbols.try_get_value(NAME.from(name), symbol ref) /\ !symbol.is_defined then
+                let symbol = _symbols[NAME.from(name)]
+
+                if !symbol.is_defined then
                     symbol.is_defined = true
                     symbol.is_edge = true
                     _edges.add((name, (s: SYMBOL) is s.value = long(find()); si))
@@ -220,7 +229,7 @@ namespace Link is
         _mark_reached() is
             let frame_name = NAME.from(".eh_frame")
             let kept = [".init", ".fini", ".llvm_faultmaps"] |> map(n => NAME.from(n)) |> ARRAY()
-            let arrays = [cast int(SECTION_TYPE.INIT_ARRAY), cast int(SECTION_TYPE.FINI_ARRAY), 16]
+            let arrays = [cast int(SectionType.INIT_ARRAY), cast int(SectionType.FINI_ARRAY), 16]
 
             for object in _objects do
                 for section in object.sections do
@@ -237,11 +246,11 @@ namespace Link is
             let start = symbol_named(NAME.from("_start"))
 
             if !start.is_defined then
-                throw LINK_EXCEPTION("nothing defines _start")
+                throw LinkException("nothing defines _start")
             fi
 
             if (start.section?.flags ?? 0) & EXECUTABLE == 0 then
-                throw LINK_EXCEPTION("_start isn't in a section that can be executed")
+                throw LinkException("_start isn't in a section that can be executed")
             fi
 
             _reach(start.section)
@@ -259,14 +268,14 @@ namespace Link is
             od
 
             if _undefined.count > 0 then
-                throw LINK_EXCEPTION("undefined: {_undefined |> map(n => n.to_string()) |> join(", ")}")
+                throw LinkException("undefined: {_undefined |> map(n => n.to_string()) |> join(", ")}")
             fi
         si
 
         _reach(section: SECTION?) is
             if section? /\ !section.is_live /\ !section.is_duplicate then
                 if !section.is_allocated then
-                    throw LINK_EXCEPTION("{section.input.path}: the program uses section {section.name}, which isn't loaded")
+                    throw LinkException("{section.input.path}: the program uses section {section.name}, which isn't loaded")
                 fi
 
                 section.is_live = true
@@ -334,7 +343,7 @@ namespace Link is
                     if section.is_debugging /\ !section.is_duplicate then
                         section.is_live = true
                         _output(section.name.to_string(), section.type, section.flags).add(section)
-                    elif section.is_live /\ section.is_allocated /\ section.type != cast int(SECTION_TYPE.NOTE) then
+                    elif section.is_live /\ section.is_allocated /\ section.type != cast int(SectionType.NOTE) then
                         _check_alignment(section)
                         _output(_output_name(section), section.type, section.flags).add(section)
                         _unwind.add(section)
@@ -348,12 +357,18 @@ namespace Link is
 
             for name in [".init_array", ".fini_array"] do
                 if _by_name.contains_key(name) then
-                    // A lone section isn't compared, so its number is checked here.
-                    for section in _by_name[name].sections do
-                        priority(section)
+                    let sections = _by_name[name].sections
+                    let order = LIST[(priority: int, place: int, section: SECTION)]()
+
+                    for section in sections do
+                        order.add((priority(section), order.count, section))
                     od
 
-                    _by_name[name].sections.sort(compare_priorities)
+                    order.sort(compare_priorities)
+
+                    for i in 0..order.count do
+                        sections[i] = order[i].section
+                    od
                 fi
             od
 
@@ -432,7 +447,7 @@ namespace Link is
         // aligned only if the distance is a multiple of the alignment.
         _check_alignment(section: SECTION) is
             if section.alignment > 1 /\ _shift % long(section.alignment) != 0L then
-                throw LINK_EXCEPTION("{section.input.path}: section {section.name} is aligned to {section.alignment} bytes, so the load address must be 0x200000 plus or minus a multiple of that")
+                throw LinkException("{section.input.path}: section {section.name} is aligned to {section.alignment} bytes, so the load address must be 0x200000 plus or minus a multiple of that")
             fi
         si
 
@@ -472,7 +487,11 @@ namespace Link is
                 output.name_offset = section_names.add(NAME.from(output.name))
             od
 
-            let table_names = [".symtab", ".strtab", ".shstrtab"] |> map(n => section_names.add(NAME.from(n))) |> ARRAY()
+            let table_names = [
+                section_names.add(NAME.from(".symtab")),
+                section_names.add(NAME.from(".strtab")),
+                section_names.add(NAME.from(".shstrtab"))
+            ]
             let strings = symbols + symbols_size
             let section_strings = strings + names.size
             let headers = align(section_strings + section_names.size, 8)
@@ -549,6 +568,10 @@ namespace Link is
         _name_offsets: LIST[int]
 
         init(..) is
+            if base < long(PAGE) \/ base > 0x7FFF_0000_0000L \/ base % long(PAGE) != 0L then
+                throw LinkException("a program can't be loaded at {base}: the address must be a multiple of {PAGE}, and at most 0x7fff00000000")
+            fi
+
             groups = SET[NAME]()
             image = IMAGE(0)
             _symbols = MAP[NAME, SYMBOL]()
@@ -699,12 +722,12 @@ namespace Link is
                     _write_distance(at, long(_by_name[".got"].address + symbol.thread_entry * 8) + _shift + addend - place, input, symbol)
                 when 23 then
                     if symbol.section? /\ symbol.section.flags & THREAD_LOCAL == 0 then
-                        throw LINK_EXCEPTION("{input.path}: {symbol.name} is used as a thread-local variable, and isn't one")
+                        throw LinkException("{input.path}: {symbol.name} is used as a thread-local variable, and isn't one")
                     fi
 
                     _write_distance(at, target - long(_thread_end) - _shift, input, symbol)
                 else
-                    throw LINK_EXCEPTION("{input.path}: relocation type {type} is not supported")
+                    throw LinkException("{input.path}: relocation type {type} is not supported")
                 esac
             od
         si
@@ -718,10 +741,10 @@ namespace Link is
         si
 
         // Usually code that isn't position independent, loaded above 2 GB.
-        _out_of_reach(input: OBJECT_FILE, symbol: SYMBOL) -> LINK_EXCEPTION is
+        _out_of_reach(input: OBJECT_FILE, symbol: SYMBOL) -> LinkException is
             let name = if symbol.type == 3 /\ symbol.section? then symbol.section.name else symbol.name fi
 
-            return LINK_EXCEPTION("{input.path}: the address of {name} doesn't fit in 32 bits: code loaded above 2 GB must be position independent")
+            return LinkException("{input.path}: the address of {name} doesn't fit in 32 bits: code loaded above 2 GB must be position independent")
         si
     si
 
@@ -730,21 +753,21 @@ namespace Link is
         let result mut = 0L
 
         if !text.starts_with("0x") \/ text.length < 3 \/ text.length > 14 then
-            throw LINK_EXCEPTION("{text} isn't a hexadecimal address")
+            throw LinkException("{text} isn't a hexadecimal address")
         fi
 
         for i in 2..text.length do
             let digit = "0123456789abcdef".index_of(text[i])
 
             if digit < 0 then
-                throw LINK_EXCEPTION("{text} isn't a hexadecimal address")
+                throw LinkException("{text} isn't a hexadecimal address")
             fi
 
             result = result * 16L + long(digit)
         od
 
         if result % long(PAGE) != 0L then
-            throw LINK_EXCEPTION("{text} isn't a multiple of {PAGE}")
+            throw LinkException("{text} isn't a multiple of {PAGE}")
         fi
 
         return result
@@ -768,23 +791,25 @@ namespace Link is
     si
 
     compare_outputs(a: OUTPUT_SECTION, b: OUTPUT_SECTION) -> int =>
-        if output_rank(a) != output_rank(b) then output_rank(a) - output_rank(b) else a.name <> b.name fi
+        if output_rank(a) != output_rank(b) then output_rank(a) - output_rank(b) else string.compare_ordinal(a.name, b.name) fi
 
-    // .init_array.<n> runs in the order of n, and before .init_array.
-    compare_priorities(a: SECTION, b: SECTION) -> int => priority(a) - priority(b)
+    // .init_array.<n> runs in the order of n, and before .init_array. Those with the same
+    // n run in the order of the input.
+    compare_priorities(a: (priority: int, place: int, section: SECTION), b: (priority: int, place: int, section: SECTION)) -> int =>
+        if a.priority != b.priority then a.priority <> b.priority else a.place <> b.place fi
 
     priority(section: SECTION) -> int is
         let digits = section.name.to_string().split(['.']) |> ARRAY()
         let last = digits[digits.count - 1]
 
-        let result: int mut
+        let result mut = 0
 
         if last =~ "init_array" \/ last =~ "fini_array" then
             return 65536
         elif int.try_parse(last, result ref) then
             return result
         else
-            throw LINK_EXCEPTION("{section.input.path}: section {section.name} doesn't end with a number that gives its order")
+            throw LinkException("{section.input.path}: section {section.name} doesn't end with a number that gives its order")
         fi
     si
 

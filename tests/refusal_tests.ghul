@@ -156,6 +156,13 @@ code_that_isnt_position_independent_above_2_gb() is
 si
 
 @test()
+an_address_a_program_cant_have() is
+    for base in [0L, -4096L, 0x1234L, 0x7FFF_0000_1000L] do
+        assert failure_at(base, [exit_with(0).bytes()])!.contains("can't be loaded at {base}")
+    od
+si
+
+@test()
 an_alignment_the_address_would_break() is
     let program = exit_with(0)
     program.sections[0].alignment = 0x20_0000L

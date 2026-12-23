@@ -25,7 +25,7 @@ namespace Link is
             _hash = hash
         si
 
-        from(text: string) -> NAME static is
+        from(text: string) -> NAME static pure is
             let bytes = Text.Encoding.utf8.get_bytes(text)
             return NAME(bytes, 0, bytes.count)
         si
@@ -48,12 +48,12 @@ namespace Link is
 
         get_hash_code() -> int => _hash
 
-        starts_with(prefix: NAME) -> bool =>
+        starts_with(prefix: NAME) -> bool pure =>
             length >= prefix.length /\ NAME(_bytes, _start, prefix.length) =~ prefix
 
         from_index(index: int) -> NAME => NAME(_bytes, _start + index, length - index)
 
-        to_string() -> string => Text.Encoding.utf8.get_string(_bytes, _start, length)
+        to_string() -> string pure => Text.Encoding.utf8.get_string(_bytes, _start, length)
     si
 
     read_16(b: ARRAY[ubyte], at: int) -> int => int(b[at]) | (int(b[at + 1]) << 8)
@@ -87,7 +87,7 @@ namespace Link is
         let sum = long(a) + long(b)
 
         if sum > long(int.max_value) then
-            throw LINK_EXCEPTION("the program is larger than 2 GB")
+            throw LinkException("the program is larger than 2 GB")
         fi
 
         return cast int(sum)

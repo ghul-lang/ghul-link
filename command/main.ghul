@@ -6,7 +6,7 @@ USAGE: string => "usage: ghul-link [--no-merge] [--times] [--base <address>] -o 
 entry(args: string[]) -> int is
     try
         return link(args)
-    catch e: Link.LINK_EXCEPTION
+    catch e: Link.LinkException
         IO.Std.error.write_line("ghul-link: {e.message}")
         return 1
     yrt
@@ -37,19 +37,27 @@ link(args: string[]) -> int is
         elif arg =~ "--times" then
             times = true
         elif arg.starts_with("-") then
-            throw Link.LINK_EXCEPTION("{arg} is not an option: {USAGE}")
+            throw Link.LinkException("{arg} is not an option: {USAGE}")
         else
             inputs.add(arg)
         fi
     od
 
     if is_output \/ is_base then
-        throw Link.LINK_EXCEPTION("{args[args.count - 1]} needs a value: {USAGE}")
+        throw Link.LinkException("{args[args.count - 1]} needs a value: {USAGE}")
     elif inputs.count == 0 then
-        throw Link.LINK_EXCEPTION("nothing to link: {USAGE}")
+        throw Link.LinkException("nothing to link: {USAGE}")
     fi
 
-    Link.LINKER(merge, times, base).link(inputs, output)
+    let linker = Link.LINKER(merge, base)
+
+    if times then
+        linker.on_step = (step: string, milliseconds: long) is
+            write_line("{milliseconds,7} ms  {step}")
+        si
+    fi
+
+    linker.link(inputs, output)
 
     return 0
 si

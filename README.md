@@ -62,11 +62,11 @@ your `ghul-project.json`:
 use default
 
 try
-    // Merge repeated strings, don't print times, and load the program at the usual address.
-    let linker = Link.LINKER(true, false, long(Link.BASE))
+    // Keep one copy of each repeated string, and load the program at the usual address.
+    let linker = Link.LINKER(true, long(Link.BASE))
 
     linker.link(["start.o", "program.o"], "program")
-catch e: Link.LINK_EXCEPTION
+catch e: Link.LinkException
     write_line("can't link: {e.message}")
 yrt
 ```
@@ -79,10 +79,12 @@ To link objects that are in memory, call `linker.add(name, bytes)` for each obje
 - shared libraries, position-independent executables, linker scripts and other processors
 - common symbols, indirect functions, thin archives, `.ctors` and `.dtors`
 - compressed sections, and sections that are both writable and executable
-- making relocated data read-only once the program has started (`GNU_RELRO`)
 
-If an input uses something in the first three lines, or is damaged, the linker writes a message that names the
-file, ends with status 1, and doesn't write an executable. It doesn't report the last one.
+If an input uses one of these, or is damaged, the linker writes a message that names the file, ends with status
+1, and doesn't write an executable.
+
+The linker doesn't make relocated data read-only once the program has started (`GNU_RELRO`), and it doesn't
+report that when it links.
 
 ## testing
 

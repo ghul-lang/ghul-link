@@ -17,14 +17,14 @@ namespace Link is
 
         is_debugging: bool => flags & ALLOCATED == 0
 
-        is_empty: bool => type == cast int(SECTION_TYPE.EMPTY)
+        is_empty: bool => type == cast int(SectionType.EMPTY)
 
         /// Puts an input section in this one. All of them must have the same permissions.
         add(section: SECTION) is
             let kept = WRITABLE | ALLOCATED | EXECUTABLE | THREAD_LOCAL
 
             if section.flags & kept != flags then
-                throw LINK_EXCEPTION("{section.input.path}: section {section.name} has different flags from the same section in {sections[0].input.path}")
+                throw LinkException("{section.input.path}: section {section.name} has different flags from the same section in {sections[0].input.path}")
             fi
 
             section.output = self
@@ -50,6 +50,7 @@ namespace Link is
         lay_out(merge: bool) is
             let next mut = size
             let merged = MAP[int, MERGER]()
+            let in_order = LIST[MERGER]()
 
             for section in sections do
                 if merge /\ section.flags & MERGED != 0 /\ section.entry_size > 0 /\ section.relocation_count == 0 then
@@ -57,6 +58,7 @@ namespace Link is
 
                     if !merged.contains_key(key) then
                         merged[key] = MERGER(section.entry_size, section.flags & STRINGS != 0)
+                        in_order.add(merged[key])
                     fi
 
                     section.pieces = merged[key].add(section)
@@ -67,13 +69,13 @@ namespace Link is
                 fi
             od
 
-            for merger in merged.values do
+            for merger in in_order do
                 next = align(next, merger.alignment)
                 merger.address = next
                 next = add_sizes(next, merger.size)
             od
 
-            mergers = merged.values |> ARRAY()
+            mergers = in_order |> ARRAY()
             size = next
         si
 
@@ -128,7 +130,7 @@ namespace Link is
 
                 starts.add(at)
 
-                let known: int mut
+                let known mut = 0
 
                 if _offsets.try_get_value(piece, known ref) then
                     offsets.add(known)
