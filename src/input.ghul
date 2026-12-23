@@ -26,7 +26,16 @@ namespace Link is
     COMPRESSED: int => 0x800
     RETAINED: int => 0x20_0000
 
-    DEBUG_PREFIX: NAME => NAME.from(".debug_")
+    /// The starts of names that are looked for in every section, made once.
+    class PREFIXES is
+        debug: NAME static
+        old_lists: ARRAY[NAME] static
+
+        init() static is
+            debug = NAME.from(".debug_")
+            old_lists = [NAME.from(".ctors"), NAME.from(".dtors")]
+        si
+    si
 
     /// How many bytes a relocation of a type changes, or -1 for a type that isn't supported.
     relocation_width(type: int) -> int =>
@@ -60,7 +69,7 @@ namespace Link is
         /// Whether the section is zeros that the file doesn't hold.
         is_empty: bool => type == cast int(SECTION_TYPE.EMPTY)
 
-        is_debugging: bool => !is_allocated /\ type == 1 /\ name.starts_with(DEBUG_PREFIX)
+        is_debugging: bool => !is_allocated /\ type == 1 /\ name.starts_with(PREFIXES.debug)
 
         add_frame(frame: FRAME) is
             if !frames? then
@@ -359,7 +368,7 @@ namespace Link is
             let is_empty = type == cast int(SECTION_TYPE.EMPTY) \/ type == 0
 
             // The first section stands for no section, and its size can be the number of sections.
-            let start = _place(h + 24, if is_empty then 0L else length fi, "section {name}")
+            let start = _place(h + 24, if is_empty then 0L else length fi, "one of its sections")
 
             if length < 0L \/ length > long(int.max_value) then
                 throw _unsupported("section {name} is larger than 2 GB")
@@ -397,7 +406,7 @@ namespace Link is
             fi
 
             // Nothing would run the functions in these lists, which came before .init_array.
-            if section.size > 0 /\ (_old_lists |> any(n => section.name.starts_with(n))) then
+            if section.size > 0 /\ (PREFIXES.old_lists |> any(n => section.name.starts_with(n))) then
                 throw _unsupported("it lists functions to run in {section.name}")
             fi
 
@@ -415,8 +424,6 @@ namespace Link is
                 fi
             fi
         si
-
-        _old_lists: ARRAY[NAME] => [NAME.from(".ctors"), NAME.from(".dtors")]
 
         // Every relocation has a symbol, and changes bytes that its section holds.
         _check_relocations() is
@@ -503,7 +510,7 @@ namespace Link is
                     throw _unsupported("{name} has a binding of {binding}")
                 fi
 
-                let section = if index == 0 \/ index == -1 then null else _section(index, "symbol {name}") fi
+                let section = if index == 0 \/ index == -1 then null else _section(index, "a symbol") fi
 
                 if section? /\ (read_64(bytes, at + 8) < 0L \/ read_64(bytes, at + 8) > long(section.size)) then
                     throw _damaged("{name} is outside section {section.name}")
