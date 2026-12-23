@@ -1,7 +1,7 @@
 {
     "name": "ghul-link",
     "kind": "program",
-    "targets": ["native"],
+    "targets": ["native", "dotnet"],
     "sources": ["*.ghul"],
     "dependencies": {
         "ghul-runtime": { "version": ">=63.18.1" },

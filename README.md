@@ -98,6 +98,9 @@ tests/programs.sh
 `tests/programs.sh` builds the programs in `tests/programs/` with LLD, links them again with `ghul-link`, and
 checks that both executables do the same.
 
+The linker writes the same bytes when it runs on .NET. To check that too, run `ghul build --target dotnet` in
+`command/`, then `tests/programs.sh --dotnet`.
+
 ## layout
 
 - `src/input.ghul`: reads and checks objects and archives, and resolves symbols.

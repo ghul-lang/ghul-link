@@ -1,0 +1,105 @@
+# Builds and tests the linker, and on a push to main tags a
+# release, which is what a project's dependency on the library resolves to.
+
+name: CICD
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version number'
+        required: true
+
+  pull_request:
+  push:
+    branches: [main]
+
+# Serialize pushes to main so two concurrent merges don't compute the same
+# version number; for pull requests, cancel any superseded run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Create a version number
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: '0'
+
+    # The patch bump of the latest vX.Y.Z tag, unless VERSION declares a
+    # higher minor or major floor.
+    - name: Determine the version
+      id: version
+      uses: ghul-lang/create-version@v1.0.0
+      with:
+        version: ${{ github.event.inputs.version }}
+        prerelease: ${{ github.event_name == 'pull_request' && format('beta.{0}', github.run_number) || '' }}
+
+  tests:
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Install ghul
+      run: |
+        curl -fsSL --retry 5 https://raw.githubusercontent.com/ghul-lang/ghul-cli/main/install.sh | sh
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+    - name: Set up .NET
+      uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: '10.0.x'
+
+    - name: Build the linker
+      working-directory: command
+      run: |
+        ghul build --target native
+        ghul build --target dotnet
+
+    - name: Run the tests
+      working-directory: tests
+      run: ghul test
+
+    # ghul has fetched LLD and the C library by now, to build the linker.
+    - name: Link real programs, and compare with LLD
+      run: tests/programs.sh --dotnet
+
+  create-release:
+    name: Create release
+    needs: [version, tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: ${{ github.event_name == 'push' }}
+
+    permissions:
+      contents: write
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: '0'
+
+    - name: Create changelog
+      run: git log -1 --format="%s%n%n%b%n%n" >changelog.txt
+
+    - name: Create a release
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        gh release create "${{ needs.version.outputs.tag }}" \
+          --target "${{ github.sha }}" \
+          --title "${{ needs.version.outputs.tag }}" \
+          --notes-file changelog.txt
