@@ -1,0 +1,10 @@
+{
+    "name": "ghul-link",
+    "kind": "program",
+    "targets": ["native"],
+    "sources": ["*.ghul"],
+    "dependencies": {
+        "ghul-runtime": { "version": ">=63.18.1" },
+        "ghul-link": { "path": ".." }
+    }
+}

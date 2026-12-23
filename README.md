@@ -1,26 +1,30 @@
 # ghul-link
 
 A static linker for x86-64 Linux, written in [ghūl](https://ghul.dev). It links the objects and archives of a
-native ghūl program into an executable, in place of LLD. It is experimental: ghūl's own builds don't use it.
+native ghūl program into an executable, in place of LLD. You can run it from the command line, or call it from
+a ghūl program.
 
-## building
+It is experimental. It links what the ghūl compiler and its C library produce, and it isn't a replacement for a
+general linker.
 
-You need the [`ghul`](https://ghul.dev/ghul-command) command, on x86-64 Linux:
+## running it
+
+You need the [`ghul`](https://ghul.dev/ghul-command) command, on x86-64 Linux. To build the linker:
 
 ```sh
+cd command
 ghul build
 ```
 
-This writes `out/native/ghul-link`.
-
-## using it
+This writes `command/out/native/ghul-link`. To link a program that uses a C library, give `crt1.o` and `crti.o`
+first and `crtn.o` last:
 
 ```sh
 ghul-link -o program crt1.o crti.o program.o libghul.a libc.a crtn.o
 ```
 
-Give `crt1.o` and `crti.o` first and `crtn.o` last, if you link with a C library. You can give archives in any
-order, because the linker searches them as one group. The program starts at `_start`.
+You can give archives in any order, because the linker searches them as one group. The program starts at
+`_start`.
 
 | option | effect |
 | --- | --- |
@@ -33,6 +37,42 @@ The linker leaves out sections that the program can't reach. It defines these sy
 them: `__ehdr_start`, `etext`, `edata`, `end`, `__bss_start`, `_GLOBAL_OFFSET_TABLE_`, and the start and end of
 `.preinit_array`, `.init_array`, `.fini_array` and `.eh_frame_hdr`. `__eh_frame_hdr_start` is the address of the
 unwind table's index, for a program with its own unwinder.
+
+## calling it from a program
+
+`ghul-link` is a source library: the `ghul` command fetches it and compiles it into your program. Name it in
+your `ghul-project.json`:
+
+```json
+{
+    "name": "my-linker",
+    "targets": ["native"],
+    "sources": ["*.ghul"],
+    "dependencies": {
+        "ghul-runtime": { "version": ">=63.18.1" },
+        "ghul-link": {
+            "git": "https://github.com/ghul-lang/ghul-link",
+            "version": ">=0.1.0"
+        }
+    }
+}
+```
+
+```ghul
+use default
+
+try
+    // Merge repeated strings, don't print times, and load the program at the usual address.
+    let linker = Link.LINKER(true, false, long(Link.BASE))
+
+    linker.link(["start.o", "program.o"], "program")
+catch e: Link.LINK_EXCEPTION
+    write_line("can't link: {e.message}")
+yrt
+```
+
+To link objects that are in memory, call `linker.add(name, bytes)` for each object or archive, then
+`linker.finish()`, which returns the executable's bytes. Make a new `LINKER` for each executable.
 
 ## what it doesn't support
 
@@ -47,7 +87,8 @@ file, ends with status 1, and doesn't write an executable. It doesn't report the
 ## testing
 
 ```sh
-ghul test
+(cd tests && ghul test)
+(cd command && ghul build)
 tests/programs.sh
 ```
 
@@ -62,3 +103,4 @@ checks that both executables do the same.
 - `src/output.ghul`: output sections, and strings and constants kept once.
 - `src/frames.ghul`: the unwind table and its index.
 - `src/bytes.ghul`: names and integers in the input, and the file being written.
+- `command/`: the command-line program.

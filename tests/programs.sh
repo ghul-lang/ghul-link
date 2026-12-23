@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Links each program in tests/programs/ from the objects and archives that ghul gives
 # LLD, and checks that it does what LLD's executable does. Needs ghul on the PATH, and
-# out/native/ghul-link, which `ghul build` makes. With names, runs only those programs.
+# the linker, which `ghul build` in command/ makes. With names, runs only those programs.
 #
 # GHUL_LLVM names the ghul-llvm to use: the newest one ghul has fetched if it isn't set.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-linker="${GHUL_LINK:-$here/out/native/ghul-link}"
+linker="${GHUL_LINK:-$here/command/out/native/ghul-link}"
 store="${XDG_CACHE_HOME:-$HOME/.cache}/ghul-cli/tools/ghul-llvm"
 GHUL_LLVM="${GHUL_LLVM:-$(find "$store" -path '*/bin/ghul-llvm' 2>/dev/null | sort -V | tail -n 1)}"
 [[ -x "$GHUL_LLVM" ]] || { echo "ghul-llvm isn't there: run ghul install llvm, or set GHUL_LLVM"; exit 1; }
