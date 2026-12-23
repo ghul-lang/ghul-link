@@ -1,0 +1,34 @@
+use IO.Std.write_line
+use Ghul.Pipes
+
+// usage: ghul-link [--no-merge] [--times] -o <output> <object or archive>...
+entry(args: string[]) -> int is
+    let inputs = Collections.LIST[string]()
+    let output mut = "a.out"
+    let is_output mut = false
+    let merge mut = true
+    let times mut = false
+
+    for arg in args do
+        if is_output then
+            output = arg
+            is_output = false
+        elif arg =~ "-o" then
+            is_output = true
+        elif arg =~ "--no-merge" then
+            merge = false
+        elif arg =~ "--times" then
+            times = true
+        else
+            inputs.add(arg)
+        fi
+    od
+
+    try
+        Link.LINKER(merge, times).link(inputs, output)
+        return 0
+    catch e: Link.LINK_EXCEPTION
+        write_line("ghul-link: {e.message}")
+        return 1
+    yrt
+si

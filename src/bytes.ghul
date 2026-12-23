@@ -1,0 +1,149 @@
+namespace Link is
+    use Ghul.Pipes
+
+    use Collections.LIST
+
+    /// A run of bytes in an input file. Two names are equal if their bytes are.
+    class NAME: Ghul.Equatable[NAME] is
+        _bytes: ARRAY[ubyte]
+        _start: int
+        _hash: int
+
+        length: int
+
+        init(bytes: ARRAY[ubyte], start: int, length: int) is
+            _bytes = bytes
+            _start = start
+            self.length = length
+
+            let hash mut = 5381
+
+            for i in start..start + length do
+                hash = hash * 33 + int(bytes[i])
+            od
+
+            _hash = hash
+        si
+
+        from(text: string) -> NAME static is
+            let bytes = Text.Encoding.utf8.get_bytes(text)
+            return NAME(bytes, 0, bytes.count)
+        si
+
+        [index: int]: ubyte => _bytes[_start + index]
+
+        =~(other: NAME) -> bool pure is
+            if _hash != other._hash \/ length != other.length then
+                return false
+            fi
+
+            for i in 0..length do
+                if _bytes[_start + i] != other._bytes[other._start + i] then
+                    return false
+                fi
+            od
+
+            return true
+        si
+
+        get_hash_code() -> int => _hash
+
+        starts_with(prefix: NAME) -> bool =>
+            length >= prefix.length /\ NAME(_bytes, _start, prefix.length) =~ prefix
+
+        from_index(index: int) -> NAME => NAME(_bytes, _start + index, length - index)
+
+        to_string() -> string => Text.Encoding.utf8.get_string(_bytes, _start, length)
+    si
+
+    read_16(b: ARRAY[ubyte], at: int) -> int => int(b[at]) | (int(b[at + 1]) << 8)
+
+    read_32(b: ARRAY[ubyte], at: int) -> int =>
+        int(b[at]) | (int(b[at + 1]) << 8) | (int(b[at + 2]) << 16) | (int(b[at + 3]) << 24)
+
+    read_64(b: ARRAY[ubyte], at: int) -> long =>
+        (long(read_32(b, at)) & 0xFFFF_FFFFL) | (long(read_32(b, at + 4)) << 32)
+
+    read_big_32(b: ARRAY[ubyte], at: int) -> int =>
+        (int(b[at]) << 24) | (int(b[at + 1]) << 16) | (int(b[at + 2]) << 8) | int(b[at + 3])
+
+    /// The name that starts at an offset and ends before the next zero byte.
+    read_name(b: ARRAY[ubyte], at: int) -> NAME is
+        let end mut = at
+
+        while b[end] != 0ub do
+            end = end + 1
+        od
+
+        return NAME(b, at, end - at)
+    si
+
+    align(value: int, alignment: int) -> int =>
+        if alignment <= 1 then value else (value + alignment - 1) / alignment * alignment fi
+
+    /// The file being written, at its full size from the start.
+    class IMAGE(size: int) is
+        bytes: Collections.VECTOR[ubyte]
+
+        init(..) is
+            bytes = repeat(0ub) |> Collections.VECTOR(size)
+        si
+
+        write_8(at: int, value: int) is bytes[at] = cast ubyte(value & 0xFF) si
+
+        write_16(at: int, value: int) is
+            write_8(at, value)
+            write_8(at + 1, value >> 8)
+        si
+
+        write_32(at: int, value: int) is
+            write_16(at, value)
+            write_16(at + 2, value >> 16)
+        si
+
+        write_64(at: int, value: long) is
+            write_32(at, cast int(value))
+            write_32(at + 4, cast int(value >> 32))
+        si
+
+        read_32(at: int) -> int =>
+            int(bytes[at]) | (int(bytes[at + 1]) << 8) | (int(bytes[at + 2]) << 16) | (int(bytes[at + 3]) << 24)
+
+        copy(at: int, source: ARRAY[ubyte], start: int, count: int) is
+            for i in 0..count do
+                bytes[at + i] = source[start + i]
+            od
+        si
+    si
+
+    /// A table of zero-terminated names.
+    class NAME_TABLE is
+        _names: LIST[NAME]
+
+        size: int
+
+        init() is
+            _names = LIST[NAME]()
+            size = 1
+        si
+
+        add(name: NAME) -> int is
+            let result = size
+            _names.add(name)
+            size = size + name.length + 1
+            return result
+        si
+
+        write(image: IMAGE, at: int) is
+            let next mut = at + 1
+
+            for name in _names do
+                for i in 0..name.length do
+                    image.bytes[next + i] = name[i]
+                od
+
+                next = next + name.length + 1
+            od
+        si
+    si
+si

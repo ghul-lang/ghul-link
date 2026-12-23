@@ -1,0 +1,177 @@
+namespace Link is
+    use Ghul.Pipes
+
+    use Collections.LIST
+    use Collections.MAP
+
+    /// A section of the executable, made from the input sections of its name.
+    class OUTPUT_SECTION(name: string, type: int, flags: int) is
+        sections: LIST[SECTION]
+
+        alignment: int public
+        size: int public
+        address: int public
+        offset: int public
+        name_offset: int public
+
+        is_empty: bool => type == cast int(SECTION_TYPE.EMPTY)
+
+        add(section: SECTION) is
+            section.output = self
+            sections.add(section)
+            alignment = max(alignment, section.alignment)
+        si
+
+        max(a: int, b: int) -> int static => if a > b then a else b fi
+
+        /// Places the input sections, for an output section at address 0.
+        lay_out(merge: bool) is
+            let next mut = size
+            let merged = MAP[int, MERGER]()
+
+            for section in sections do
+                if merge /\ section.flags & MERGED != 0 /\ section.entry_size > 0 /\ section.relocation_count == 0 then
+                    let key = section.entry_size * 2 + (if section.flags & STRINGS != 0 then 1 else 0 fi)
+
+                    if !merged.contains_key(key) then
+                        merged[key] = MERGER(section.entry_size, section.flags & STRINGS != 0)
+                    fi
+
+                    section.pieces = merged[key].add(section)
+                else
+                    next = align(next, section.alignment)
+                    section.address = next
+                    next = next + section.size
+                fi
+            od
+
+            for merger in merged.values do
+                next = align(next, merger.alignment)
+                merger.address = next
+                next = next + merger.size
+            od
+
+            mergers = merged.values |> ARRAY()
+            size = next
+        si
+
+        mergers: ARRAY[MERGER]
+
+        init(..) is
+            sections = LIST[SECTION]()
+            alignment = 1
+            mergers = []
+        si
+
+        place(address: int, offset: int) is
+            self.address = address
+            self.offset = offset
+
+            for section in sections do
+                section.address = section.address + address
+            od
+
+            for merger in mergers do
+                merger.address = merger.address + address
+            od
+        si
+    si
+
+    /// Strings or constants of one size, each kept once.
+    class MERGER(entry_size: int, is_strings: bool) is
+        _offsets: MAP[NAME, int]
+        _pieces: LIST[(NAME, int)]
+
+        alignment: int
+
+        init(..) is
+            _offsets = MAP[NAME, int]()
+            _pieces = LIST[(NAME, int)]()
+            alignment = 1
+        si
+        size: int
+        address: int public
+
+        add(section: SECTION) -> PIECES is
+            alignment = OUTPUT_SECTION.max(alignment, section.alignment)
+
+            let bytes = section.input.bytes
+            let starts = LIST[int]()
+            let offsets = LIST[int]()
+            let at mut = 0
+
+            while at < section.size do
+                let length = if is_strings then _string_length(bytes, section.start + at) else entry_size fi
+                let piece = NAME(bytes, section.start + at, length)
+
+                starts.add(at)
+
+                let known: int mut
+
+                if _offsets.try_get_value(piece, known ref) then
+                    offsets.add(known)
+                else
+                    size = align(size, section.alignment)
+                    _offsets[piece] = size
+                    _pieces.add((piece, size))
+                    offsets.add(size)
+                    size = size + length
+                fi
+
+                at = at + length
+            od
+
+            return PIECES(self, starts, offsets)
+        si
+
+        _string_length(bytes: ARRAY[ubyte], start: int) -> int is
+            let at mut = start
+
+            do
+                let is_end mut = true
+
+                for i in 0..entry_size do
+                    if bytes[at + i] != 0ub then
+                        is_end = false
+                    fi
+                od
+
+                at = at + entry_size
+
+                if is_end then
+                    return at - start
+                fi
+            od
+        si
+
+        write(image: IMAGE, output: OUTPUT_SECTION) is
+            for (piece, offset) in _pieces do
+                let at = output.offset + address - output.address + offset
+
+                for i in 0..piece.length do
+                    image.bytes[at + i] = piece[i]
+                od
+            od
+        si
+    si
+
+    /// Where each piece of an input section went.
+    class PIECES(merger: MERGER, starts: LIST[int], offsets: LIST[int]) is
+        address_of(offset: int) -> int is
+            let low mut = 0
+            let high mut = starts.count - 1
+
+            while low < high do
+                let middle = (low + high + 1) / 2
+
+                if starts[middle] <= offset then
+                    low = middle
+                else
+                    high = middle - 1
+                fi
+            od
+
+            return merger.address + offsets[low] + offset - starts[low]
+        si
+    si
+si

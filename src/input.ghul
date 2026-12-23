@@ -1,0 +1,280 @@
+namespace Link is
+    use Ghul.Pipes
+
+    use Collections.LIST
+    use Collections.MAP
+
+    enum SECTION_TYPE is
+        SYMBOLS = 2,
+        RELOCATIONS = 4,
+        NOTE = 7,
+        EMPTY = 8,
+        INIT_ARRAY = 14,
+        FINI_ARRAY = 15,
+        GROUP = 17,
+        SYMBOL_INDICES = 18
+    si
+
+    WRITABLE: int => 1
+    ALLOCATED: int => 2
+    EXECUTABLE: int => 4
+    MERGED: int => 0x10
+    STRINGS: int => 0x20
+    GROUPED: int => 0x200
+    THREAD_LOCAL: int => 0x400
+    RETAINED: int => 0x20_0000
+
+    /// One section of an input object.
+    class SECTION(input: OBJECT_FILE, name: NAME, type: int, flags: int, start: int, size: int, link: int, info: int, alignment: int, entry_size: int) is
+        /// The section's relocations: where in the file they start, and how many there are.
+        relocations: int public
+        relocation_count: int public
+
+        is_live: bool public
+
+        /// A copy of a group another object supplied first.
+        is_duplicate: bool public
+
+        output: OUTPUT_SECTION? public
+        address: int public
+        pieces: PIECES? public
+
+        /// The unwind records of the functions in this section.
+        frames: LIST[FRAME]? public
+
+        is_allocated: bool => flags & ALLOCATED != 0
+
+        add_frame(frame: FRAME) is
+            if !frames? then
+                frames = LIST[FRAME]()
+            fi
+
+            frames!.add(frame)
+        si
+
+        address_of(offset: int) -> int =>
+            if pieces? then pieces.address_of(offset) else address + offset fi
+    si
+
+    /// A symbol, shared by every object that refers to it unless it is local.
+    class SYMBOL(name: NAME) is
+        section: SECTION? public
+        value: long public
+        size: long public
+        type: int public
+        is_defined: bool public
+        is_weak: bool public
+        is_local: bool public
+
+        /// Whether something needs a definition, as a weak reference doesn't.
+        is_required: bool public
+
+        /// The archive member that defines the symbol, if it hasn't been read.
+        member: MEMBER? public
+
+        /// The entries in the table of addresses, or -1.
+        address_entry: int public
+        thread_entry: int public
+
+        init(..) is
+            address_entry = -1
+            thread_entry = -1
+        si
+
+        output_address: int =>
+            if section? then section.address_of(cast int(value)) else cast int(value) fi
+    si
+
+    class MEMBER(archive: ARCHIVE, offset: int) is
+        is_read: bool public
+    si
+
+    class ARCHIVE(path: string, bytes: ARRAY[ubyte]) is
+        /// Calls `found` with each symbol in the archive's index and the member that defines it.
+        read_index(found: (NAME, MEMBER) -> void) is
+            let position = 8
+
+            if bytes[position] != 0x2F`ub \/ bytes[position + 1] != 0x20`ub then
+                throw LINK_EXCEPTION("{path} has no index")
+            fi
+
+            let table = position + 60
+            let count = read_big_32(bytes, table)
+            let members = MAP[int, MEMBER]()
+            let at mut = table + 4 + count * 4
+
+            for i in 0..count do
+                let offset = read_big_32(bytes, table + 4 + i * 4)
+                let name = read_name(bytes, at)
+
+                at = at + name.length + 1
+
+                if !members.contains_key(offset) then
+                    members[offset] = MEMBER(self, offset)
+                fi
+
+                found(name, members[offset])
+            od
+        si
+    si
+
+    class LINK_EXCEPTION(message: string): Ghul.Exception is
+        super(message)
+    si
+
+    /// A relocatable object, read from a file or from inside an archive.
+    class OBJECT_FILE(path: string, bytes: ARRAY[ubyte], base: int) is
+        sections: LIST[SECTION]
+        symbols: LIST[SYMBOL]
+
+        init(..) is
+            sections = LIST[SECTION]()
+            symbols = LIST[SYMBOL]()
+        si
+
+        _symbol_table: SECTION?
+        _symbol_indices: SECTION?
+
+        read(linker: LINKER) is
+            _read_sections()
+            _drop_duplicate_groups(linker)
+            _read_symbols(linker)
+        si
+
+        _read_sections() is
+            if read_32(bytes, base) != 0x464C_457F \/ read_16(bytes, base + 16) != 1 \/ read_16(bytes, base + 18) != 62 then
+                throw LINK_EXCEPTION("{path} is not an x86-64 ELF object")
+            fi
+
+            let table = base + cast int(read_64(bytes, base + 40))
+            let count mut = read_16(bytes, base + 60)
+            let names_index mut = read_16(bytes, base + 62)
+
+            // An object with too many sections for the header's 16 bits puts
+            // both numbers in the first section's header.
+            if count == 0 then
+                count = cast int(read_64(bytes, table + 32))
+            fi
+
+            if names_index == 0xFFFF then
+                names_index = read_32(bytes, table + 40)
+            fi
+
+            let names = base + cast int(read_64(bytes, table + names_index * 64 + 24))
+
+            for i in 0..count do
+                let h = table + i * 64
+
+                let section = SECTION(
+                    self,
+                    read_name(bytes, names + read_32(bytes, h)),
+                    read_32(bytes, h + 4),
+                    cast int(read_64(bytes, h + 8)),
+                    base + cast int(read_64(bytes, h + 24)),
+                    cast int(read_64(bytes, h + 32)),
+                    read_32(bytes, h + 40),
+                    read_32(bytes, h + 44),
+                    cast int(read_64(bytes, h + 48)),
+                    cast int(read_64(bytes, h + 56))
+                )
+
+                sections.add(section)
+
+                if section.type == cast int(SECTION_TYPE.SYMBOLS) then
+                    _symbol_table = section
+                elif section.type == cast int(SECTION_TYPE.SYMBOL_INDICES) then
+                    _symbol_indices = section
+                fi
+            od
+
+            for section in sections do
+                if section.type == cast int(SECTION_TYPE.RELOCATIONS) then
+                    let target = sections[section.info]
+                    target.relocations = section.start
+                    target.relocation_count = section.size / 24
+                fi
+            od
+        si
+
+        _drop_duplicate_groups(linker: LINKER) is
+            for group in sections do
+                // Only a group marked COMDAT is one of several copies.
+                if group.type == cast int(SECTION_TYPE.GROUP) /\ read_32(bytes, group.start) == 1 then
+                    let symbols = sections[group.link]
+                    let entry = symbols.start + group.info * 24
+                    let name = read_name(bytes, sections[symbols.link].start + read_32(bytes, entry))
+
+                    if !linker.groups.add(name) then
+                        for i in 1..group.size / 4 do
+                            sections[read_32(bytes, group.start + i * 4)].is_duplicate = true
+                        od
+                    fi
+                fi
+            od
+        si
+
+        _read_symbols(linker: LINKER) is
+            let table = _symbol_table
+
+            if !table? then
+                return
+            fi
+
+            let names = sections[table.link].start
+
+            for i in 0..table.size / 24 do
+                let at = table.start + i * 24
+                let info = int(bytes[at + 4])
+                let binding = info >> 4
+                let index mut = read_16(bytes, at + 6)
+
+                if index == 0xFFFF then
+                    index = read_32(bytes, _symbol_indices!.start + i * 4)
+                elif index == 0xFFF2 then
+                    throw LINK_EXCEPTION("{path}: common symbols are not supported")
+                elif index == 0xFFF1 then
+                    index = -1
+                fi
+
+                let name = read_name(bytes, names + read_32(bytes, at))
+
+                if info & 15 == 10 then
+                    throw LINK_EXCEPTION("{path}: {name} is an indirect function, which is not supported")
+                fi
+
+                let section = if index > 0 then sections[index] else null fi
+                let is_defined = index != 0 /\ !(section?.is_duplicate ?? false)
+
+                if binding == 0 then
+                    let symbol = SYMBOL(name)
+                    symbol.is_local = true
+                    _define(symbol, section, at, info & 15, false)
+                    symbol.is_defined = is_defined
+                    symbols.add(symbol)
+                else
+                    let symbol = linker.symbol_named(name)
+                    symbols.add(symbol)
+
+                    if is_defined then
+                        if !symbol.is_defined \/ (symbol.is_weak /\ binding != 2) then
+                            _define(symbol, section, at, info & 15, binding == 2)
+                        elif binding != 2 /\ !symbol.is_weak then
+                            throw LINK_EXCEPTION("{name} is defined twice, the second time in {path}")
+                        fi
+                    elif binding != 2 then
+                        linker.require(symbol)
+                    fi
+                fi
+            od
+        si
+
+        _define(symbol: SYMBOL, section: SECTION?, at: int, type: int, is_weak: bool) is
+            symbol.is_defined = true
+            symbol.is_weak = is_weak
+            symbol.section = section
+            symbol.type = type
+            symbol.value = read_64(bytes, at + 8)
+            symbol.size = read_64(bytes, at + 16)
+        si
+    si
+si

@@ -1,0 +1,655 @@
+namespace Link is
+    use Ghul.Pipes
+
+    use Collections.LIST
+    use Collections.MAP
+    use Collections.SET
+
+    use IO.Std.write_line
+
+    BASE: int => 0x20_0000
+    PAGE: int => 4096
+
+    /// Links objects and archives into a static x86-64 Linux executable.
+    class LINKER(merge: bool, show_times: bool) is
+        groups: SET[NAME]
+        image: IMAGE
+
+        _symbols: MAP[NAME, SYMBOL]
+        _objects: LIST[OBJECT_FILE]
+        _wanted: LIST[MEMBER]
+        _undefined: SET[NAME]
+
+        _pending: LIST[SECTION]
+        _table_entries: LIST[(symbol: SYMBOL, is_thread_offset: bool)]
+
+        _outputs: LIST[OUTPUT_SECTION]
+        _by_name: MAP[string, OUTPUT_SECTION]
+
+        _unwind: UNWIND_TABLE
+        _thread_end: int
+
+        _clock: Time.Stopwatch
+
+        link(paths: Collections.Iterable[string], output: string) is
+            for path in paths do
+                add(path, IO.File.read_all_bytes(path))
+            od
+
+            _read_wanted()
+            _time("read and resolve")
+
+            _define_edges()
+            _mark_reached()
+            _time("find what is reached")
+
+            _lay_out()
+            _time("lay out")
+
+            _write()
+            _time("write and relocate")
+
+            IO.File.write_all_bytes(output, image.bytes |> ARRAY())
+            set_mode(output, 0x1ED)
+            _time("save")
+        si
+
+        _time(step: string) is
+            if show_times then
+                write_line("{_clock.elapsed_milliseconds,7} ms  {step}")
+                _clock = Time.Stopwatch.start_new()
+            fi
+        si
+
+        // resolving
+
+        add(path: string, bytes: ARRAY[ubyte]) is
+            if bytes[0] == 0x21`ub then
+                ARCHIVE(path, bytes).read_index((name, member) is
+                    let symbol = symbol_named(name)
+
+                    if !symbol.is_defined /\ !symbol.member? then
+                        symbol.member = member
+
+                        if symbol.is_required then
+                            _wanted.add(member)
+                        fi
+                    fi
+                si)
+            else
+                _add_object(OBJECT_FILE(path, bytes, 0))
+            fi
+
+            _read_wanted()
+        si
+
+        _add_object(object: OBJECT_FILE) is
+            _objects.add(object)
+            object.read(self)
+        si
+
+        symbol_named(name: NAME) -> SYMBOL is
+            let result: SYMBOL mut
+
+            if !_symbols.try_get_value(name, result ref) then
+                result = SYMBOL(name)
+                _symbols[name] = result
+            fi
+
+            return result
+        si
+
+        /// Records that a symbol needs a definition.
+        require(symbol: SYMBOL) is
+            symbol.is_required = true
+
+            if !symbol.is_defined /\ symbol.member? then
+                _wanted.add(symbol.member)
+            fi
+        si
+
+        _read_wanted() is
+            let next mut = 0
+
+            while next < _wanted.count do
+                let member = _wanted[next]
+                next = next + 1
+
+                if !member.is_read then
+                    member.is_read = true
+                    _add_object(OBJECT_FILE("{member.archive.path} at {member.offset}", member.archive.bytes, member.offset + 60))
+                fi
+            od
+
+            _wanted.clear()
+        si
+
+        // Names for the edges of sections, given their addresses after layout.
+        _edges: LIST[(name: string, set: (SYMBOL) -> void)]
+
+        _define_edges() is
+            let edge = (name: string, find: () -> int) is
+                let symbol: SYMBOL mut
+
+                if _symbols.try_get_value(NAME.from(name), symbol ref) /\ !symbol.is_defined then
+                    symbol.is_defined = true
+                    _edges.add((name, (s: SYMBOL) is s.value = long(find()); si))
+                fi
+            si
+
+            for (name, section) in [
+                ("__preinit_array", ".preinit_array"),
+                ("__init_array", ".init_array"),
+                ("__fini_array", ".fini_array"),
+                ("__ghul_faultmaps", ".llvm_faultmaps")
+            ] do
+                edge("{name}_start", () => _start_of(section))
+                edge("{name}_end", () => _end_of(section))
+            od
+
+            edge("_GLOBAL_OFFSET_TABLE_", () => _start_of(".got"))
+            edge("__ehdr_start", () => BASE)
+            edge("__bss_start", () => _start_of(".bss"))
+
+            for name in ["etext", "_etext"] do
+                edge(name, () => _end_of(".text"))
+            od
+
+            for name in ["edata", "_edata"] do
+                edge(name, () => _end_of(".data"))
+            od
+
+            for name in ["end", "_end"] do
+                edge(name, () => _last_address)
+            od
+        si
+
+        _last_address: int
+
+        _start_of(name: string) -> int => if _by_name.contains_key(name) then _by_name[name].address else BASE fi
+
+        _end_of(name: string) -> int =>
+            if _by_name.contains_key(name) then _by_name[name].address + _by_name[name].size else BASE fi
+
+        // reachability
+
+        _mark_reached() is
+            let frame_name = NAME.from(".eh_frame")
+            let kept = [".init", ".fini", ".llvm_faultmaps"] |> map(n => NAME.from(n)) |> ARRAY()
+            let arrays = [cast int(SECTION_TYPE.INIT_ARRAY), cast int(SECTION_TYPE.FINI_ARRAY), 16]
+
+            for object in _objects do
+                for section in object.sections do
+                    if section.name =~ frame_name /\ !section.is_duplicate then
+                        _unwind.read(section)
+                    elif section.flags & RETAINED != 0 \/ (arrays |> any(t => t == section.type)) \/ (kept |> any(n => n =~ section.name)) then
+                        _reach(section)
+                    fi
+                od
+            od
+
+            let start = symbol_named(NAME.from("_start"))
+
+            if !start.is_defined then
+                throw LINK_EXCEPTION("nothing defines _start")
+            fi
+
+            _reach(start.section)
+
+            while _pending.count > 0 do
+                let section = _pending[_pending.count - 1]
+                _pending.remove_at(_pending.count - 1)
+
+                _follow(section.input, section.relocations, section.relocation_count)
+
+                for frame in section.frames ?? LIST[FRAME]() do
+                    _follow(frame.record.input, frame.record.relocations, frame.record.relocation_count)
+                    _follow(frame.header.input, frame.header.relocations, frame.header.relocation_count)
+                od
+            od
+
+            if _undefined.count > 0 then
+                throw LINK_EXCEPTION("undefined: {_undefined |> map(n => n.to_string()) |> join(", ")}")
+            fi
+        si
+
+        _reach(section: SECTION?) is
+            if section? /\ !section.is_live /\ !section.is_duplicate then
+                section.is_live = true
+                _pending.add(section)
+            fi
+        si
+
+        _follow(input: OBJECT_FILE, relocations: int, count: int) is
+            for i in 0..count do
+                let at = relocations + i * 24
+                let type = read_32(input.bytes, at + 8)
+                let symbol = input.symbols[read_32(input.bytes, at + 12)]
+
+                if type == 22 /\ symbol.thread_entry < 0 then
+                    symbol.thread_entry = _table_entries.count
+                    _table_entries.add((symbol, true))
+                elif is_table_entry(type) /\ symbol.address_entry < 0 /\ !can_relax(input.bytes, input.sections, at, type, relocations) then
+                    symbol.address_entry = _table_entries.count
+                    _table_entries.add((symbol, false))
+                fi
+
+                if symbol.is_defined then
+                    _reach(symbol.section)
+                elif symbol.is_required \/ symbol.is_local then
+                    // The null symbol is local, and stands for zero.
+                    if symbol.name.length > 0 then
+                        _undefined.add(symbol.name)
+                    fi
+                fi
+            od
+        si
+
+        is_table_entry(type: int) -> bool static => type == 9 \/ type == 41 \/ type == 42
+
+        // An instruction that loads an address from the table can compute it
+        // instead. That needs the instruction's bytes, which only the
+        // writing step has at hand, so every such symbol has an entry.
+        can_relax(bytes: ARRAY[ubyte], sections: LIST[SECTION], at: int, type: int, relocations: int) -> bool static => false
+
+        // layout
+
+        _output_name(section: SECTION) -> string is
+            for (prefix, name) in _prefixes do
+                if
+                    section.name.starts_with(prefix) /\
+                    (section.name.length == prefix.length \/ section.name[prefix.length] == 0x2E`ub)
+                then
+                    return name
+                fi
+            od
+
+            return section.name.to_string()
+        si
+
+        _prefixes: ARRAY[(prefix: NAME, name: string)]
+
+        _output(name: string, type: int, flags: int) -> OUTPUT_SECTION is
+            if !_by_name.contains_key(name) then
+                let created = OUTPUT_SECTION(name, type, flags & (WRITABLE | ALLOCATED | EXECUTABLE | THREAD_LOCAL))
+                _by_name[name] = created
+                _outputs.add(created)
+            fi
+
+            return _by_name[name]
+        si
+
+        _lay_out() is
+            for object in _objects do
+                for section in object.sections do
+                    if section.is_live /\ section.is_allocated /\ section.type != cast int(SECTION_TYPE.NOTE) then
+                        _output(_output_name(section), section.type, section.flags).add(section)
+                        _unwind.add(section)
+                    fi
+                od
+            od
+
+            for name in [".init_array", ".fini_array"] do
+                if _by_name.contains_key(name) then
+                    _by_name[name].sections.sort(compare_priorities)
+                fi
+            od
+
+            for output in _outputs do
+                output.lay_out(merge)
+            od
+
+            _unwind.finish()
+
+            let index = _output(".eh_frame_hdr", 1, ALLOCATED)
+            index.size = _unwind.index_size
+            index.alignment = 4
+
+            let frames = _output(".eh_frame", 1, ALLOCATED)
+            frames.size = _unwind.size
+            frames.alignment = 8
+
+            let table = _output(".got", 1, ALLOCATED | WRITABLE)
+            table.size = _table_entries.count * 8
+            table.alignment = 8
+
+            _outputs.sort(compare_outputs)
+
+            let address mut = BASE + 64 + SEGMENTS * 56
+            let offset mut = address - BASE
+            let group mut = 0
+
+            for output in _outputs do
+                let next_group = output_rank(output) / 10
+
+                if next_group != group then
+                    group = next_group
+                    address = align(address, PAGE) + offset % PAGE
+                fi
+
+                let start = align(address, output.alignment)
+                offset = offset + start - address
+                output.place(start, offset)
+
+                if output.flags & THREAD_LOCAL != 0 then
+                    _thread_alignment = OUTPUT_SECTION.max(_thread_alignment, output.alignment)
+                    _thread_end = start + output.size
+                fi
+
+                // Thread-local storage that starts as zeros takes no room of its own.
+                if output.is_empty /\ output.flags & THREAD_LOCAL != 0 then
+                    address = start
+                else
+                    address = start + output.size
+
+                    if !output.is_empty then
+                        offset = offset + output.size
+                    fi
+                fi
+            od
+
+            _last_address = address
+            _file_end = offset
+
+            _thread_end = align(_thread_end, _thread_alignment)
+
+            for (name, set) in _edges do
+                set(symbol_named(NAME.from(name)))
+            od
+        si
+
+        _file_end: int
+        _thread_alignment: int
+
+        // writing
+
+        _write() is
+            let names = NAME_TABLE()
+            let section_names = NAME_TABLE()
+            let local_symbols = LIST[SYMBOL]()
+            let global_symbols = LIST[SYMBOL]()
+
+            for object in _objects do
+                for symbol in object.symbols do
+                    if symbol.is_local /\ _is_shown(symbol) then
+                        local_symbols.add(symbol)
+                    fi
+                od
+            od
+
+            for symbol in _symbols.values do
+                if _is_shown(symbol) then
+                    global_symbols.add(symbol)
+                fi
+            od
+
+            let symbols = align(_file_end, 8)
+            let symbols_size = (local_symbols.count + global_symbols.count + 1) * 24
+
+            for symbol in local_symbols |> cat(global_symbols) do
+                _name_offsets.add(names.add(symbol.name))
+            od
+
+            for output in _outputs do
+                output.name_offset = section_names.add(NAME.from(output.name))
+            od
+
+            let table_names = [".symtab", ".strtab", ".shstrtab"] |> map(n => section_names.add(NAME.from(n))) |> ARRAY()
+            let strings = symbols + symbols_size
+            let section_strings = strings + names.size
+            let headers = align(section_strings + section_names.size, 8)
+
+            image = IMAGE(headers + (_outputs.count + 4) * 64)
+
+            let padding = 0xCC
+
+            for output in _outputs do
+                if !output.is_empty then
+                    if output.flags & EXECUTABLE != 0 /\ output.name =~ ".text" then
+                        for i in 0..output.size do
+                            image.write_8(output.offset + i, padding)
+                        od
+                    fi
+
+                    for section in output.sections |> filter(s => !s.pieces?) do
+                        let at = output.offset + section.address - output.address
+                        image.copy(at, section.input.bytes, section.start, section.size)
+                        relocate(section.input, section.relocations, section.relocation_count, 0, section.address, at)
+                    od
+
+                    for merger in output.mergers do
+                        merger.write(image, output)
+                    od
+                fi
+            od
+
+            _unwind.write(self, _by_name[".eh_frame"], _by_name[".eh_frame_hdr"])
+
+            let entry mut = _by_name[".got"].offset
+
+            for (symbol, is_thread_offset) in _table_entries do
+                image.write_64(entry, long(if is_thread_offset then symbol.output_address - _thread_end else symbol.output_address fi))
+                entry = entry + 8
+            od
+
+            let at mut = symbols + 24
+            let index mut = 0
+
+            for symbol in local_symbols |> cat(global_symbols) do
+                let output = symbol.section?.output
+                let value = if symbol.type == 6 then symbol.output_address - _thread_start else symbol.output_address fi
+
+                image.write_32(at, _name_offsets[index])
+                image.write_8(at + 4, symbol.type | (if symbol.is_local then 0 elif symbol.is_weak then 0x20 else 0x10 fi))
+                image.write_16(at + 6, if output? then _outputs.index_of(output) + 1 else 0xFFF1 fi)
+                image.write_64(at + 8, long(value))
+                image.write_64(at + 16, symbol.size)
+                at = at + 24
+                index = index + 1
+            od
+
+            names.write(image, strings)
+            section_names.write(image, section_strings)
+
+            let header mut = headers + 64
+
+            for output in _outputs do
+                _write_section(header, output.name_offset, output.type, output.flags, output.address, output.offset, output.size, 0, 0, output.alignment, 0)
+                header = header + 64
+            od
+
+            _write_section(header, table_names[0], 2, 0, 0, symbols, symbols_size, _outputs.count + 2, local_symbols.count + 1, 8, 24)
+            _write_section(header + 64, table_names[1], 3, 0, 0, strings, names.size, 0, 0, 1, 0)
+            _write_section(header + 128, table_names[2], 3, 0, 0, section_strings, section_names.size, 0, 0, 1, 0)
+
+            _write_header(headers)
+        si
+
+        _name_offsets: LIST[int]
+
+        init(..) is
+            groups = SET[NAME]()
+            image = IMAGE(0)
+            _symbols = MAP[NAME, SYMBOL]()
+            _objects = LIST[OBJECT_FILE]()
+            _wanted = LIST[MEMBER]()
+            _undefined = SET[NAME]()
+            _pending = LIST[SECTION]()
+            _table_entries = LIST[(symbol: SYMBOL, is_thread_offset: bool)]()
+            _outputs = LIST[OUTPUT_SECTION]()
+            _by_name = MAP[string, OUTPUT_SECTION]()
+            _unwind = UNWIND_TABLE()
+            _clock = Time.Stopwatch.start_new()
+            _edges = LIST[(name: string, set: (SYMBOL) -> void)]()
+            _prefixes = [".text", ".rodata", ".data.rel.ro", ".data", ".bss", ".tdata", ".tbss", ".gcc_except_table", ".init_array", ".fini_array", ".preinit_array"] |> map(n => (NAME.from(n), n)) |> ARRAY()
+            _thread_alignment = 1
+            _name_offsets = LIST[int]()
+        si
+
+        _thread_start: int =>
+            _outputs |> filter(o => o.flags & THREAD_LOCAL != 0) |> map(o => o.address) |> first() ?? 0
+
+        // What a debugger or a backtrace can use: not a section's own
+        // symbol, a file's name or an assembler's temporary label.
+        _is_shown(symbol: SYMBOL) -> bool =>
+            symbol.is_defined /\
+            symbol.name.length > 0 /\
+            symbol.type != 3 /\
+            symbol.type != 4 /\
+            (!symbol.section? \/ symbol.section.output?) /\
+            !(symbol.name.length > 1 /\ symbol.name[0] == 0x2E`ub /\ symbol.name[1] == 0x4C`ub)
+
+        _write_section(at: int, name: int, type: int, flags: int, address: int, offset: int, size: int, link: int, info: int, alignment: int, entry_size: int) is
+            image.write_32(at, name)
+            image.write_32(at + 4, type)
+            image.write_64(at + 8, long(flags))
+            image.write_64(at + 16, long(address))
+            image.write_64(at + 24, long(offset))
+            image.write_64(at + 32, long(size))
+            image.write_32(at + 40, link)
+            image.write_32(at + 44, info)
+            image.write_64(at + 48, long(alignment))
+            image.write_64(at + 56, long(entry_size))
+        si
+
+        SEGMENTS: int static => 7
+
+        _write_header(sections: int) is
+            image.write_32(0, 0x464C_457F)
+            image.write_32(4, 0x0001_0102)
+            image.write_16(16, 2)
+            image.write_16(18, 62)
+            image.write_32(20, 1)
+            image.write_64(24, long(symbol_named(NAME.from("_start")).output_address))
+            image.write_64(32, 64L)
+            image.write_64(40, long(sections))
+            image.write_16(52, 64)
+            image.write_16(54, 56)
+            image.write_16(56, SEGMENTS)
+            image.write_16(58, 64)
+            image.write_16(60, _outputs.count + 4)
+            image.write_16(62, _outputs.count + 3)
+
+            let headers_size = 64 + SEGMENTS * 56
+
+            _write_segment(0, 6, 4, 64, BASE + 64, SEGMENTS * 56, SEGMENTS * 56, 8)
+
+            for (group, flags) in [(0, 4), (1, 5), (2, 6)] do
+                let members = _outputs |> filter(o => output_rank(o) / 10 == group /\ !(o.is_empty /\ o.flags & THREAD_LOCAL != 0)) |> ARRAY()
+                let start = if group == 0 then BASE else members[0].address fi
+                let offset = if group == 0 then 0 else members[0].offset fi
+                let end = members[members.count - 1].address + members[members.count - 1].size
+                let file_end = members |> filter(o => !o.is_empty) |> map(o => o.offset + o.size) |> max() ?? offset
+
+                _write_segment(1 + group, 1, flags, offset, start, file_end - offset, end - start, PAGE)
+            od
+
+            let thread_sections = _outputs |> filter(o => o.flags & THREAD_LOCAL != 0) |> ARRAY()
+
+            if thread_sections.count > 0 then
+                let first = thread_sections[0]
+                let last = thread_sections[thread_sections.count - 1]
+                let file_size = thread_sections |> filter(o => !o.is_empty) |> map(o => o.size) |> sum()
+
+                _write_segment(4, 7, 4, first.offset, first.address, file_size, last.address + last.size - first.address, _thread_alignment)
+            fi
+
+            let index = _by_name[".eh_frame_hdr"]
+            _write_segment(5, 0x6474_E550, 4, index.offset, index.address, index.size, index.size, 4)
+            _write_segment(6, 0x6474_E551, 6, 0, 0, 0, 0, 16)
+        si
+
+        _write_segment(index: int, type: int, flags: int, offset: int, address: int, file_size: int, size: int, alignment: int) is
+            let at = 64 + index * 56
+
+            image.write_32(at, type)
+            image.write_32(at + 4, flags)
+            image.write_64(at + 8, long(offset))
+            image.write_64(at + 16, long(address))
+            image.write_64(at + 24, long(address))
+            image.write_64(at + 32, long(file_size))
+            image.write_64(at + 40, long(size))
+            image.write_64(at + 48, long(alignment))
+        si
+
+        /// Applies relocations to bytes already copied to the image.
+        /// - skipped: how far into their section the bytes start
+        relocate(input: OBJECT_FILE, relocations: int, count: int, skipped: int, address: int, offset: int) is
+            let bytes = input.bytes
+
+            for i in 0..count do
+                let r = relocations + i * 24
+                let where_ = cast int(read_64(bytes, r)) - skipped
+                let type = read_32(bytes, r + 8)
+                let symbol = input.symbols[read_32(bytes, r + 12)]
+                let addend = read_64(bytes, r + 16)
+
+                // An addend to a section's own symbol says which part of the
+                // section is meant, and merging moves the parts.
+                let target =
+                    if symbol.type == 3 /\ symbol.section?.pieces? then
+                        long(symbol.section!.address_of(cast int(symbol.value + addend)))
+                    else
+                        long(symbol.output_address) + addend
+                    fi
+
+                let at = offset + where_
+                let place = long(address + where_)
+
+                case type
+                when 0 then
+                when 1 then image.write_64(at, target)
+                when 24 then image.write_64(at, target - place)
+                when 2, 4 then _write_distance(at, target - place, input, symbol)
+                when 10, 11 then _write_distance(at, target, input, symbol)
+                when 9, 41, 42 then
+                    _write_distance(at, long(_by_name[".got"].address + symbol.address_entry * 8) + addend - place, input, symbol)
+                when 22 then
+                    _write_distance(at, long(_by_name[".got"].address + symbol.thread_entry * 8) + addend - place, input, symbol)
+                when 23 then _write_distance(at, target - long(_thread_end), input, symbol)
+                else
+                    throw LINK_EXCEPTION("{input.path}: relocation type {type} is not supported")
+                esac
+            od
+        si
+
+        _write_distance(at: int, value: long, input: OBJECT_FILE, symbol: SYMBOL) is
+            if value != long(cast int(value)) then
+                throw LINK_EXCEPTION("{input.path}: {symbol.name} is out of reach")
+            fi
+
+            image.write_32(at, cast int(value))
+        si
+    si
+
+    // The order in the file. The tens digit is the segment.
+    output_rank(output: OUTPUT_SECTION) -> int is
+        if output.flags & EXECUTABLE != 0 then
+            return if output.name =~ ".text" then 10 else 11 fi
+        elif output.flags & WRITABLE == 0 then
+            return if output.name =~ ".eh_frame_hdr" then 1 elif output.name =~ ".eh_frame" then 2 else 0 fi
+        elif output.flags & THREAD_LOCAL != 0 then
+            return if output.is_empty then 21 else 20 fi
+        elif output.is_empty then
+            return 29
+        else
+            return if output.name =~ ".data" then 25 else 22 fi
+        fi
+    si
+
+    compare_outputs(a: OUTPUT_SECTION, b: OUTPUT_SECTION) -> int =>
+        if output_rank(a) != output_rank(b) then output_rank(a) - output_rank(b) else a.name <> b.name fi
+
+    // .init_array.<n> runs in the order of n, and before .init_array.
+    compare_priorities(a: SECTION, b: SECTION) -> int => priority(a) - priority(b)
+
+    priority(section: SECTION) -> int is
+        let digits = section.name.to_string().split(['.']) |> ARRAY()
+        let last = digits[digits.count - 1]
+
+        return if last =~ "init_array" \/ last =~ "fini_array" then 65536 else int.parse(last) fi
+    si
+
+    @extern("libc", "chmod")
+    set_mode(path: string, mode: int) -> int
+si

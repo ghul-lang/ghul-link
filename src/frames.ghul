@@ -1,0 +1,157 @@
+namespace Link is
+    use Ghul.Pipes
+
+    use Collections.LIST
+
+    /// A record of the unwind table: a header that frames share, or one frame.
+    class UNWIND_RECORD(section: SECTION, start: int, size: int, relocations: int, relocation_count: int) is
+        input: OBJECT_FILE => section.input
+
+        /// Where the record starts in its input section.
+        section_offset: int => start - section.start
+
+        /// Where the record goes in the output table, or -1.
+        offset: int public
+
+        init(..) is
+            offset = -1
+        si
+
+        symbol(index: int) -> SYMBOL =>
+            input.symbols[read_32(input.bytes, relocations + index * 24 + 12)]
+    si
+
+    /// The unwind information for one function.
+    class FRAME(record: UNWIND_RECORD, header: UNWIND_RECORD)
+
+    /// The unwind table and the sorted index the unwinder searches.
+    class UNWIND_TABLE is
+        _headers: LIST[UNWIND_RECORD]
+        _records: LIST[UNWIND_RECORD]
+        _frames: LIST[FRAME]
+
+        init() is
+            _headers = LIST[UNWIND_RECORD]()
+            _records = LIST[UNWIND_RECORD]()
+            _frames = LIST[FRAME]()
+        si
+
+        size: int
+        index_size: int => 12 + _frames.count * 8
+
+        /// Reads an input table, and gives each function's section its frames.
+        read(section: SECTION) is
+            let bytes = section.input.bytes
+            let headers = Collections.MAP[int, UNWIND_RECORD]()
+            let at mut = section.start
+            let relocation mut = section.relocations
+            let relocations_end = relocation + section.relocation_count * 24
+            let end = section.start + section.size
+
+            while at < end do
+                let length = read_32(bytes, at)
+
+                if length == 0 then
+                    return
+                elif length == -1 then
+                    throw LINK_EXCEPTION("{section.input.path}: 64-bit unwind records are not supported")
+                fi
+
+                let next = at + 4 + length
+                let first = relocation
+
+                while relocation < relocations_end /\ cast int(read_64(bytes, relocation)) < next - section.start do
+                    relocation = relocation + 24
+                od
+
+                let record = UNWIND_RECORD(section, at, length + 4, first, (relocation - first) / 24)
+                let header_distance = read_32(bytes, at + 4)
+
+                if header_distance == 0 then
+                    headers[at] = _known_header(record)
+                elif record.relocation_count > 0 then
+                    record.symbol(0).section?.add_frame(FRAME(record, headers[at + 4 - header_distance]))
+                fi
+
+                at = next
+            od
+        si
+
+        // Objects compiled alike have the same header, which is kept once.
+        _known_header(record: UNWIND_RECORD) -> UNWIND_RECORD is
+            let contents = NAME(record.input.bytes, record.start, record.size)
+
+            for known in _headers do
+                if
+                    known.relocation_count == record.relocation_count /\
+                    NAME(known.input.bytes, known.start, known.size) =~ contents /\
+                    (record.relocation_count == 0 \/ known.symbol(0) == record.symbol(0))
+                then
+                    return known
+                fi
+            od
+
+            _headers.add(record)
+            return record
+        si
+
+        add(section: SECTION) is
+            for frame in section.frames ?? LIST[FRAME]() do
+                if frame.header.offset < 0 then
+                    _place(frame.header)
+                fi
+
+                _place(frame.record)
+                _frames.add(frame)
+            od
+        si
+
+        _place(record: UNWIND_RECORD) is
+            record.offset = size
+            _records.add(record)
+            size = size + record.size
+        si
+
+        // A zero length ends the table.
+        finish() is size = size + 4 si
+
+        write(linker: LINKER, table: OUTPUT_SECTION, index: OUTPUT_SECTION) is
+            let image = linker.image
+
+            for r in _records do
+                image.copy(table.offset + r.offset, r.input.bytes, r.start, r.size)
+                linker.relocate(r.input, r.relocations, r.relocation_count, r.section_offset, table.address + r.offset, table.offset + r.offset)
+            od
+
+            let entries = LIST[(function: int, frame: int)]()
+
+            for frame in _frames do
+                let at = frame.record.offset
+
+                image.write_32(table.offset + at + 4, at + 4 - frame.header.offset)
+
+                // A frame gives its function as a distance from its own field.
+                let start = table.address + at + 8 + image.read_32(table.offset + at + 8)
+                entries.add((start, table.address + at))
+            od
+
+            entries.sort(compare_entries)
+
+            // Version 1; the table's address as a distance, the count as
+            // itself, and each pair as distances from the index.
+            image.write_32(index.offset, 0x3B03_1B01)
+            image.write_32(index.offset + 4, table.address - (index.address + 4))
+            image.write_32(index.offset + 8, entries.count)
+
+            let at mut = index.offset + 12
+
+            for (start, frame) in entries do
+                image.write_32(at, start - index.address)
+                image.write_32(at + 4, frame - index.address)
+                at = at + 8
+            od
+        si
+    si
+
+    compare_entries(a: (function: int, frame: int), b: (function: int, frame: int)) -> int => a.function - b.function
+si
