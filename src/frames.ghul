@@ -57,6 +57,10 @@ namespace Link is
                     throw LINK_EXCEPTION("{section.input.path}: 64-bit unwind records are not supported")
                 fi
 
+                if length < 4 \/ length > end - at - 4 then
+                    throw LINK_EXCEPTION("{section.input.path} is damaged: a record goes past the end of the unwind table")
+                fi
+
                 let next = at + 4 + length
                 let first = relocation
 
@@ -68,13 +72,61 @@ namespace Link is
                 let header_distance = read_32(bytes, at + 4)
 
                 if header_distance == 0 then
+                    _check_header(record)
                     headers[at] = _known_header(record)
-                elif record.relocation_count > 0 then
-                    record.symbol(0).section?.add_frame(FRAME(record, headers[at + 4 - header_distance]))
+                else
+                    let header: UNWIND_RECORD mut
+
+                    if !headers.try_get_value(at + 4 - header_distance, header ref) then
+                        throw LINK_EXCEPTION("{section.input.path} is damaged: a record in the unwind table doesn't have a header")
+                    fi
+
+                    // The first relocation gives the function.
+                    if record.relocation_count == 0 \/ cast int(read_64(bytes, first)) != at + 8 - section.start then
+                        throw LINK_EXCEPTION("{section.input.path}: a record in the unwind table doesn't name its function with a relocation, which is not supported")
+                    fi
+
+                    record.symbol(0).section?.add_frame(FRAME(record, header))
                 fi
 
                 at = next
             od
+        si
+
+        // The index needs each frame to give its function as a 32-bit distance.
+        _check_header(record: UNWIND_RECORD) is
+            let bytes = record.input.bytes
+            let end = record.start + record.size
+            let augmentation = read_name(bytes, record.start + 9)
+            let at mut = record.start + 9 + augmentation.length + 1
+
+            // The code alignment, the data alignment, the return address and the size of what follows.
+            for i in 0..4 do
+                while at < end /\ bytes[at] >= 0x80ub do
+                    at = at + 1
+                od
+
+                at = at + 1
+            od
+
+            let is_distance mut = false
+
+            for i in 1..augmentation.length do
+                case char(int(augmentation[i]))
+                when 'R' then
+                    is_distance = at < end /\ bytes[at] == 0x1B`ub
+                    at = at + 1
+                when 'P' then
+                    at = at + (if at < end /\ (int(bytes[at]) & 7 == 4 \/ int(bytes[at]) & 7 == 0) then 9 else 5 fi)
+                when 'L' then
+                    at = at + 1
+                else
+                esac
+            od
+
+            if !is_distance \/ at > end then
+                throw LINK_EXCEPTION("{record.input.path}: the unwind table is in a form that is not supported")
+            fi
         si
 
         // Objects compiled alike have the same header, which is kept once.

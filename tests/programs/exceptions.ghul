@@ -1,0 +1,29 @@
+use default
+
+check(n: int) -> int is
+    if n > 3 then
+        throw Ghul.ArgumentException("{n} is too many")
+    fi
+
+    return n * 2
+si
+
+try
+    write_line("{check(2)}")
+    write_line("{check(5)}")
+catch e: Ghul.ArgumentException
+    write_line("caught: {e.message}")
+finally
+    write_line("finally")
+yrt
+
+try
+    write_line("{[1, 2, 3][check(3)]}")
+catch e: Ghul.IndexOutOfRangeException
+    write_line("caught: {e.message}")
+yrt
+
+write_line("{2n ** 100}")
+
+// Nothing catches this, so it ends the program with a backtrace.
+check(9)

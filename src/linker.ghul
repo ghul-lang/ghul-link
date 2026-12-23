@@ -43,14 +43,39 @@ namespace Link is
         _loaded_address(symbol: SYMBOL) -> long =>
             long(symbol.output_address) + (if symbol.section? \/ symbol.is_edge then _shift else 0L fi)
 
+        /// Links files, and writes the executable once everything has succeeded.
         link(paths: Collections.Iterable[string], output: string) is
             for path in paths do
-                add(path, IO.File.read_all_bytes(path))
+                add(path, _read(path))
             od
 
-            _read_wanted()
             _time("read and resolve")
 
+            let bytes = finish()
+
+            try
+                IO.File.write_all_bytes(output, bytes)
+            catch e: IO.IOException
+                throw LINK_EXCEPTION("can't write {output}: {e.message}")
+            yrt
+
+            if set_mode(output, 0x1ED) != 0 then
+                throw LINK_EXCEPTION("can't make {output} executable")
+            fi
+
+            _time("save")
+        si
+
+        _read(path: string) -> ARRAY[ubyte] is
+            try
+                return IO.File.read_all_bytes(path)
+            catch e: IO.IOException
+                throw LINK_EXCEPTION("can't read {path}: {e.message}")
+            yrt
+        si
+
+        /// Links what was added, and returns the executable's bytes.
+        finish() -> ARRAY[ubyte] is
             _define_edges()
             _mark_reached()
             _time("find what is reached")
@@ -61,9 +86,7 @@ namespace Link is
             _write()
             _time("write and relocate")
 
-            IO.File.write_all_bytes(output, image.bytes |> ARRAY())
-            set_mode(output, 0x1ED)
-            _time("save")
+            return image.bytes |> ARRAY()
         si
 
         _time(step: string) is
@@ -75,8 +98,15 @@ namespace Link is
 
         // resolving
 
+        /// Adds an object or an archive.
+        ///
+        /// - path: what messages call it
         add(path: string, bytes: ARRAY[ubyte]) is
-            if bytes[0] == 0x21`ub then
+            let magic = if bytes.count >= 8 then Text.Encoding.utf8.get_string(bytes, 0, 8) else "" fi
+
+            if magic =~ "!<thin>\n" then
+                throw LINK_EXCEPTION("{path} is a thin archive, which is not supported")
+            elif magic =~ "!<arch>\n" then
                 ARCHIVE(path, bytes).read_index((name, member) is
                     let symbol = symbol_named(name)
 
@@ -89,7 +119,7 @@ namespace Link is
                     fi
                 si)
             else
-                _add_object(OBJECT_FILE(path, bytes, 0))
+                _add_object(OBJECT_FILE(path, bytes, 0, bytes.count))
             fi
 
             _read_wanted()
@@ -129,7 +159,7 @@ namespace Link is
 
                 if !member.is_read then
                     member.is_read = true
-                    _add_object(OBJECT_FILE("{member.archive.path} at {member.offset}", member.archive.bytes, member.offset + 60))
+                    _add_object(member.read())
                 fi
             od
 
@@ -196,6 +226,8 @@ namespace Link is
                 for section in object.sections do
                     if section.name =~ frame_name /\ !section.is_duplicate then
                         _unwind.read(section)
+                    elif !section.is_allocated then
+                        continue
                     elif section.flags & RETAINED != 0 \/ (arrays |> any(t => t == section.type)) \/ (kept |> any(n => n =~ section.name)) then
                         _reach(section)
                     fi
@@ -206,6 +238,10 @@ namespace Link is
 
             if !start.is_defined then
                 throw LINK_EXCEPTION("nothing defines _start")
+            fi
+
+            if (start.section?.flags ?? 0) & EXECUTABLE == 0 then
+                throw LINK_EXCEPTION("_start isn't in a section that can be executed")
             fi
 
             _reach(start.section)
@@ -229,6 +265,10 @@ namespace Link is
 
         _reach(section: SECTION?) is
             if section? /\ !section.is_live /\ !section.is_duplicate then
+                if !section.is_allocated then
+                    throw LINK_EXCEPTION("{section.input.path}: the program uses section {section.name}, which isn't loaded")
+                fi
+
                 section.is_live = true
                 _pending.add(section)
             fi
@@ -295,14 +335,24 @@ namespace Link is
                         section.is_live = true
                         _output(section.name.to_string(), section.type, section.flags).add(section)
                     elif section.is_live /\ section.is_allocated /\ section.type != cast int(SECTION_TYPE.NOTE) then
+                        _check_alignment(section)
                         _output(_output_name(section), section.type, section.flags).add(section)
                         _unwind.add(section)
                     fi
                 od
             od
 
+            for output in _outputs do
+                output.settle_type()
+            od
+
             for name in [".init_array", ".fini_array"] do
                 if _by_name.contains_key(name) then
+                    // A lone section isn't compared, so its number is checked here.
+                    for section in _by_name[name].sections do
+                        priority(section)
+                    od
+
                     _by_name[name].sections.sort(compare_priorities)
                 fi
             od
@@ -352,10 +402,10 @@ namespace Link is
                 if output.is_empty /\ output.flags & THREAD_LOCAL != 0 then
                     address = start
                 else
-                    address = start + output.size
+                    address = add_sizes(start, output.size)
 
                     if !output.is_empty then
-                        offset = offset + output.size
+                        offset = add_sizes(offset, output.size)
                     fi
                 fi
             od
@@ -366,7 +416,7 @@ namespace Link is
             for output in _outputs |> filter(o => o.is_debugging) do
                 offset = align(offset, output.alignment)
                 output.place(0, offset)
-                offset = offset + output.size
+                offset = add_sizes(offset, output.size)
             od
 
             _file_end = offset
@@ -376,6 +426,14 @@ namespace Link is
             for (name, set) in _edges do
                 set(symbol_named(NAME.from(name)))
             od
+        si
+
+        // The layout is made for the default address, so moving it keeps a section
+        // aligned only if the distance is a multiple of the alignment.
+        _check_alignment(section: SECTION) is
+            if section.alignment > 1 /\ _shift % long(section.alignment) != 0L then
+                throw LINK_EXCEPTION("{section.input.path}: section {section.name} is aligned to {section.alignment} bytes, so the load address must be 0x200000 plus or minus a multiple of that")
+            fi
         si
 
         _file_end: int
@@ -431,8 +489,13 @@ namespace Link is
 
                     for section in output.sections |> filter(s => !s.pieces?) do
                         let at = output.offset + section.address - output.address
-                        image.copy(at, section.input.bytes, section.start, section.size)
-                        relocate(section.input, section.relocations, section.relocation_count, 0, section.address, at)
+
+                        if section.is_empty then
+                            image.clear(at, section.size)
+                        else
+                            image.copy(at, section.input.bytes, section.start, section.size)
+                            relocate(section.input, section.relocations, section.relocation_count, 0, section.address, at)
+                        fi
                     od
 
                     for merger in output.mergers do
@@ -622,12 +685,24 @@ namespace Link is
                 when 1 then image.write_64(at, target)
                 when 24 then image.write_64(at, target - place)
                 when 2, 4 then _write_distance(at, target - place, input, symbol)
-                when 10, 11 then _write_distance(at, target, input, symbol)
+                when 11 then _write_distance(at, target, input, symbol)
+                when 10 then
+                    // The processor extends this one with zeros, not with its sign.
+                    if target < 0L \/ target > 0xFFFF_FFFFL then
+                        throw _out_of_reach(input, symbol)
+                    fi
+
+                    image.write_32(at, cast int(target))
                 when 9, 41, 42 then
                     _write_distance(at, long(_by_name[".got"].address + symbol.address_entry * 8) + _shift + addend - place, input, symbol)
                 when 22 then
                     _write_distance(at, long(_by_name[".got"].address + symbol.thread_entry * 8) + _shift + addend - place, input, symbol)
-                when 23 then _write_distance(at, target - long(_thread_end) - _shift, input, symbol)
+                when 23 then
+                    if symbol.section? /\ symbol.section.flags & THREAD_LOCAL == 0 then
+                        throw LINK_EXCEPTION("{input.path}: {symbol.name} is used as a thread-local variable, and isn't one")
+                    fi
+
+                    _write_distance(at, target - long(_thread_end) - _shift, input, symbol)
                 else
                     throw LINK_EXCEPTION("{input.path}: relocation type {type} is not supported")
                 esac
@@ -636,10 +711,17 @@ namespace Link is
 
         _write_distance(at: int, value: long, input: OBJECT_FILE, symbol: SYMBOL) is
             if value != long(cast int(value)) then
-                throw LINK_EXCEPTION("{input.path}: {symbol.name} is out of reach")
+                throw _out_of_reach(input, symbol)
             fi
 
             image.write_32(at, cast int(value))
+        si
+
+        // Usually code that isn't position independent, loaded above 2 GB.
+        _out_of_reach(input: OBJECT_FILE, symbol: SYMBOL) -> LINK_EXCEPTION is
+            let name = if symbol.type == 3 /\ symbol.section? then symbol.section.name else symbol.name fi
+
+            return LINK_EXCEPTION("{input.path}: the address of {name} doesn't fit in 32 bits: code loaded above 2 GB must be position independent")
         si
     si
 
@@ -695,7 +777,15 @@ namespace Link is
         let digits = section.name.to_string().split(['.']) |> ARRAY()
         let last = digits[digits.count - 1]
 
-        return if last =~ "init_array" \/ last =~ "fini_array" then 65536 else int.parse(last) fi
+        let result: int mut
+
+        if last =~ "init_array" \/ last =~ "fini_array" then
+            return 65536
+        elif int.try_parse(last, result ref) then
+            return result
+        else
+            throw LINK_EXCEPTION("{section.input.path}: section {section.name} doesn't end with a number that gives its order")
+        fi
     si
 
     @extern("libc", "chmod")

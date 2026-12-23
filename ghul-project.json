@@ -1,0 +1,12 @@
+{
+    "name": "ghul-link",
+    "kind": "program",
+    "targets": ["native"],
+    "sources": ["src/**/*.ghul"],
+    "requires": { "compiler": ">=97.14.0" },
+    "dependencies": { "ghul-runtime": { "version": ">=63.18.1" } },
+    "test": {
+        "sources": ["tests/*.ghul"],
+        "dependencies": { "ghul-testing": { "git": "https://github.com/ghul-lang/ghul-testing", "version": ">=0.7.0" } }
+    }
+}

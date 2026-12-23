@@ -1,0 +1,226 @@
+use default
+use Collections.LIST
+
+/// A section for an object that a test makes.
+class TEST_SECTION(name: string, type: int, flags: int, contents: LIST[ubyte]) is
+    /// The size of a section of zeros, which doesn't have contents.
+    empty_size: int public
+    alignment: long public
+    entry_size: long public
+    link: int public
+    info: int public
+    relocations: LIST[(offset: long, type: int, symbol: int, addend: long)]
+
+    init(..) is
+        alignment = 1L
+        relocations = LIST[(offset: long, type: int, symbol: int, addend: long)]()
+    si
+
+    relocate(offset: int, type: int, symbol: int, addend: int) is
+        relocations.add((long(offset), type, symbol, long(addend)))
+    si
+si
+
+/// Makes a relocatable x86-64 object, right or deliberately wrong, without an assembler.
+class OBJECT_BUILDER is
+    sections: LIST[TEST_SECTION]
+
+    // The name, the info byte, the section and the value of each symbol.
+    _symbols: LIST[(name: string, info: int, section: int, value: long)]
+
+    init() is
+        sections = LIST[TEST_SECTION]()
+        _symbols = LIST[(name: string, info: int, section: int, value: long)]()
+    si
+
+    /// Adds a section. The number of a section, for a symbol, is its place counted from 1.
+    section(name: string, type: int, flags: int, contents: int[]) -> TEST_SECTION is
+        let added = TEST_SECTION(name, type, flags, contents |> map(b => cast ubyte(b)) |> LIST())
+        sections.add(added)
+        return added
+    si
+
+    code(contents: int[]) -> TEST_SECTION => section(".text", 1, 6, contents)
+
+    /// Adds a symbol, and returns its number. Section 0 leaves it undefined.
+    symbol(name: string, info: int, section: int, value: int) -> int is
+        _symbols.add((name, info, section, long(value)))
+        return _symbols.count
+    si
+
+    global(name: string, section: int, value: int) -> int => symbol(name, 0x12, section, value)
+
+    undefined(name: string) -> int => symbol(name, 0x10, 0, 0)
+
+    bytes() -> ARRAY[ubyte] is
+        let result = LIST[ubyte]()
+        let names = LIST[ubyte]([0ub])
+        let strings = LIST[ubyte]([0ub])
+        let symbols = LIST[ubyte](repeat(0ub, 24))
+        let all = LIST[TEST_SECTION](sections)
+        let symbol_table = sections.count + 1
+
+        for s in _symbols do
+            add_32(symbols, strings.count)
+            add_text(strings, s.name)
+            add_16(symbols, s.info)
+            add_16(symbols, s.section)
+            add_64(symbols, s.value)
+            add_64(symbols, 0L)
+        od
+
+        let table = TEST_SECTION(".symtab", 2, 0, symbols)
+        table.link = symbol_table + 1
+        table.info = 1
+        table.entry_size = 24L
+        all.add(table)
+        all.add(TEST_SECTION(".strtab", 3, 0, strings))
+
+        for i in 0..sections.count do
+            if sections[i].relocations.count > 0 then
+                let contents = LIST[ubyte]()
+
+                for r in sections[i].relocations do
+                    add_64(contents, r.offset)
+                    add_32(contents, r.type)
+                    add_32(contents, r.symbol)
+                    add_64(contents, r.addend)
+                od
+
+                let relocations = TEST_SECTION(".rela{sections[i].name}", 4, 0, contents)
+                relocations.link = symbol_table
+                relocations.info = i + 1
+                all.add(relocations)
+            fi
+        od
+
+        all.add(TEST_SECTION(".shstrtab", 3, 0, names))
+
+        let name_offsets = LIST[int]()
+
+        for s in all do
+            name_offsets.add(names.count)
+            add_text(names, s.name)
+        od
+
+        result.add_range(repeat(0ub, 64))
+
+        let offsets = LIST[int]()
+
+        for s in all do
+            offsets.add(result.count)
+            result.add_range(s.contents)
+        od
+
+        let headers = result.count
+        result.add_range(repeat(0ub, 64))
+
+        for i in 0..all.count do
+            let s = all[i]
+            add_32(result, name_offsets[i])
+            add_32(result, s.type)
+            add_64(result, long(s.flags))
+            add_64(result, 0L)
+            add_64(result, long(offsets[i]))
+            add_64(result, long(if s.type == 8 then s.empty_size else s.contents.count fi))
+            add_32(result, s.link)
+            add_32(result, s.info)
+            add_64(result, s.alignment)
+            add_64(result, s.entry_size)
+        od
+
+        let header = LIST[ubyte]()
+        add_32(header, 0x464C_457F)
+        add_32(header, 0x0001_0102)
+        add_64(header, 0L)
+        add_16(header, 1)
+        add_16(header, 62)
+        add_32(header, 1)
+        add_64(header, 0L)
+        add_64(header, 0L)
+        add_64(header, long(headers))
+        add_32(header, 0)
+        add_16(header, 64)
+        add_16(header, 0)
+        add_16(header, 0)
+        add_16(header, 64)
+        add_16(header, all.count + 1)
+        add_16(header, all.count)
+
+        for i in 0..64 do
+            result[i] = header[i]
+        od
+
+        return result |> ARRAY()
+    si
+si
+
+add_16(to: LIST[ubyte], value: int) is
+    to.add(cast ubyte(value & 0xFF))
+    to.add(cast ubyte((value >> 8) & 0xFF))
+si
+
+add_32(to: LIST[ubyte], value: int) is
+    add_16(to, value)
+    add_16(to, value >> 16)
+si
+
+add_64(to: LIST[ubyte], value: long) is
+    add_32(to, cast int(value))
+    add_32(to, cast int(value >> 32))
+si
+
+add_text(to: LIST[ubyte], text: string) is
+    to.add_range(Text.Encoding.utf8.get_bytes(text))
+    to.add(0ub)
+si
+
+/// An archive with an index of the given symbols, each defined by the member with its number.
+archive_of(members: ARRAY[ubyte][], symbols: (name: string, member: int)[]) -> ARRAY[ubyte] is
+    let result = Text.Encoding.utf8.get_bytes("!<arch>\n") |> LIST()
+    let index_size = 4 + symbols.count * 4 + (symbols |> map(s => s.name.length + 1) |> sum())
+    let places = LIST[int]()
+    let next mut = 8 + 60 + index_size + index_size % 2
+
+    for m in members do
+        places.add(next)
+        next = next + 60 + m.count + m.count % 2
+    od
+
+    add_member_header(result, "/", index_size)
+    add_big_32(result, symbols.count)
+
+    for s in symbols do
+        add_big_32(result, places[s.member])
+    od
+
+    for s in symbols do
+        add_text(result, s.name)
+    od
+
+    if index_size % 2 == 1 then
+        result.add(0ub)
+    fi
+
+    for i in 0..members.count do
+        add_member_header(result, "member{i}.o/", members[i].count)
+        result.add_range(members[i])
+
+        if members[i].count % 2 == 1 then
+            result.add(0x0A`ub)
+        fi
+    od
+
+    return result |> ARRAY()
+si
+
+add_member_header(to: LIST[ubyte], name: string, size: int) is
+    let text = "{name,-16}{"0",-12}{"0",-6}{"0",-6}{"644",-8}{size,-10}`\n"
+    to.add_range(Text.Encoding.utf8.get_bytes(text))
+si
+
+add_big_32(to: LIST[ubyte], value: int) is
+    for shift in [24, 16, 8, 0] do
+        to.add(cast ubyte((value >> shift) & 0xFF))
+    od
+si

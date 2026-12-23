@@ -7,6 +7,7 @@ namespace Link is
     enum SECTION_TYPE is
         SYMBOLS = 2,
         RELOCATIONS = 4,
+        RELOCATIONS_WITHOUT_ADDENDS = 9,
         NOTE = 7,
         EMPTY = 8,
         INIT_ARRAY = 14,
@@ -22,9 +23,19 @@ namespace Link is
     STRINGS: int => 0x20
     GROUPED: int => 0x200
     THREAD_LOCAL: int => 0x400
+    COMPRESSED: int => 0x800
     RETAINED: int => 0x20_0000
 
     DEBUG_PREFIX: NAME => NAME.from(".debug_")
+
+    /// How many bytes a relocation of a type changes, or -1 for a type that isn't supported.
+    relocation_width(type: int) -> int =>
+        case type
+        when 0 then 0
+        when 1, 24 then 8
+        when 2, 4, 9, 10, 11, 22, 23, 41, 42 then 4
+        else -1
+        esac
 
     /// One section of an input object.
     class SECTION(input: OBJECT_FILE, name: NAME, type: int, flags: int, start: int, size: int, link: int, info: int, alignment: int, entry_size: int) is
@@ -45,6 +56,9 @@ namespace Link is
         frames: LIST[FRAME]? public
 
         is_allocated: bool => flags & ALLOCATED != 0
+
+        /// Whether the section is zeros that the file doesn't hold.
+        is_empty: bool => type == cast int(SECTION_TYPE.EMPTY)
 
         is_debugging: bool => !is_allocated /\ type == 1 /\ name.starts_with(DEBUG_PREFIX)
 
@@ -94,19 +108,93 @@ namespace Link is
 
     class MEMBER(archive: ARCHIVE, offset: int) is
         is_read: bool public
+
+        /// Reads the member as an object.
+        read() -> OBJECT_FILE is
+            let bytes = archive.bytes
+
+            if offset < 8 \/ offset > bytes.count - 60 \/ bytes[offset + 58] != 0x60`ub then
+                throw LINK_EXCEPTION("{archive.path} is damaged: its index gives {offset} as the place of a member")
+            fi
+
+            let size = _read_size(bytes, offset + 48)
+            let start = offset + 60
+
+            if size < 0 \/ size > bytes.count - start then
+                throw LINK_EXCEPTION("{archive.path} is damaged: the member at {offset} goes past the end of the file")
+            fi
+
+            return OBJECT_FILE("{archive.path}({_name})", bytes, start, size)
+        si
+
+        _name: string is
+            let text = Text.Encoding.utf8.get_string(archive.bytes, offset, 16).trim()
+            let place: int mut
+
+            // A longer name is in a table, and this gives its place there.
+            if text.starts_with("/") /\ int.try_parse(text.substring(1), place ref) then
+                return archive.long_name(place)
+            fi
+
+            return text.trim_end(['/'])
+        si
+
+        // A size is decimal digits, padded with spaces to ten characters.
+        _read_size(bytes: ARRAY[ubyte], at: int) -> int is
+            let size: int mut
+
+            return if int.try_parse(Text.Encoding.utf8.get_string(bytes, at, 10).trim(), size ref) then size else -1 fi
+        si
     si
 
     class ARCHIVE(path: string, bytes: ARRAY[ubyte]) is
-        /// Calls `found` with each symbol in the archive's index and the member that defines it.
-        read_index(found: (NAME, MEMBER) -> void) is
-            let position = 8
+        // The table of long names, which comes after the index, if there is one.
+        _long_names: int
 
-            if bytes[position] != 0x2F`ub \/ bytes[position + 1] != 0x20`ub then
-                throw LINK_EXCEPTION("{path} has no index")
+        long_name(place: int) -> string is
+            let start = _long_names + place
+            let end mut = start
+
+            if _long_names == 0 \/ place < 0 \/ place >= bytes.count - _long_names then
+                return "/{place}"
             fi
 
-            let table = position + 60
+            while end < bytes.count /\ bytes[end] != 0x2F`ub /\ bytes[end] != 0x0A`ub do
+                end = end + 1
+            od
+
+            return Text.Encoding.utf8.get_string(bytes, start, end - start)
+        si
+
+        /// Calls `found` with each symbol in the archive's index and the member that defines it.
+        read_index(found: (NAME, MEMBER) -> void) is
+            // An archive that holds nothing.
+            if bytes.count == 8 then
+                return
+            fi
+
+            let table = 8 + 60
+
+            if bytes.count < table + 4 \/ !(Text.Encoding.utf8.get_string(bytes, 8, 16).trim() =~ "/") then
+                throw LINK_EXCEPTION("{path} doesn't have an index of its symbols that can be read: run ranlib on it")
+            fi
+
             let count = read_big_32(bytes, table)
+
+            if count < 0 \/ count > (bytes.count - table - 4) / 4 then
+                throw LINK_EXCEPTION("{path} is damaged: its index doesn't fit in the file")
+            fi
+
+            let index_size: int mut
+
+            if int.try_parse(Text.Encoding.utf8.get_string(bytes, 8 + 48, 10).trim(), index_size ref) /\ index_size >= 0 /\ index_size < bytes.count - table then
+                let next = table + index_size + index_size % 2
+
+                if next + 60 <= bytes.count /\ bytes[next] == 0x2F`ub /\ bytes[next + 1] == 0x2F`ub then
+                    _long_names = next + 60
+                fi
+            fi
+
             let members = MAP[int, MEMBER]()
             let at mut = table + 4 + count * 4
 
@@ -130,7 +218,10 @@ namespace Link is
     si
 
     /// A relocatable object, read from a file or from inside an archive.
-    class OBJECT_FILE(path: string, bytes: ARRAY[ubyte], base: int) is
+    ///
+    /// - base: where it starts in the bytes
+    /// - size: how many of them it is
+    class OBJECT_FILE(path: string, bytes: ARRAY[ubyte], base: int, size: int) is
         sections: LIST[SECTION]
         symbols: LIST[SYMBOL]
 
@@ -142,18 +233,71 @@ namespace Link is
         _symbol_table: SECTION?
         _symbol_indices: SECTION?
 
+        /// Reads the sections and symbols, and checks everything in them that the
+        /// linker relies on later.
         read(linker: LINKER) is
+            _check_header()
             _read_sections()
             _drop_duplicate_groups(linker)
             _read_symbols(linker)
+            _check_relocations()
+        si
+
+        _damaged(what: string) -> LINK_EXCEPTION => LINK_EXCEPTION("{path} is damaged: {what}")
+
+        _unsupported(what: string) -> LINK_EXCEPTION => LINK_EXCEPTION("{path}: {what}, which is not supported")
+
+        _check_header() is
+            if size >= 4 /\ read_16(bytes, base) == 0x4342 /\ read_16(bytes, base + 2) == 0xDEC0 then
+                throw LINK_EXCEPTION("{path} is LLVM bitcode, not an object")
+            fi
+
+            if size < 64 \/ read_32(bytes, base) != 0x464C_457F then
+                throw LINK_EXCEPTION("{path} isn't an ELF object or an archive")
+            fi
+
+            if bytes[base + 4] != 2ub \/ bytes[base + 5] != 1ub \/ read_16(bytes, base + 18) != 62 then
+                throw LINK_EXCEPTION("{path} is for another processor: only x86-64 is supported")
+            fi
+
+            case read_16(bytes, base + 16)
+            when 1 then
+            when 2 then throw LINK_EXCEPTION("{path} is an executable, not an object")
+            when 3 then throw LINK_EXCEPTION("{path} is a shared library or an executable: only objects and archives can be linked")
+            else throw LINK_EXCEPTION("{path} isn't an object")
+            esac
+        si
+
+        // A place in the file, from a field that holds its distance from the object's start.
+        _place(at: int, length: long, what: string) -> int is
+            let distance = read_64(bytes, at)
+
+            if distance < 0L \/ length < 0L \/ length > long(size) \/ distance > long(size) - length then
+                throw _damaged("{what} goes past the end of the file")
+            fi
+
+            return base + cast int(distance)
+        si
+
+        // A name in a table of them, which ends inside the table.
+        _name(table: SECTION, offset: int) -> NAME is
+            if offset < 0 \/ offset >= table.size \/ bytes[table.start + table.size - 1] != 0ub then
+                throw _damaged("a name is outside its table")
+            fi
+
+            return read_name(bytes, table.start + offset)
+        si
+
+        _section(index: int, what: string) -> SECTION is
+            if index <= 0 \/ index >= sections.count then
+                throw _damaged("{what} refers to section {index}, and there are {sections.count}")
+            fi
+
+            return sections[index]
         si
 
         _read_sections() is
-            if read_32(bytes, base) != 0x464C_457F \/ read_16(bytes, base + 16) != 1 \/ read_16(bytes, base + 18) != 62 then
-                throw LINK_EXCEPTION("{path} is not an x86-64 ELF object")
-            fi
-
-            let table = base + cast int(read_64(bytes, base + 40))
+            let table = _place(base + 40, 64L, "its table of sections")
             let count mut = read_16(bytes, base + 60)
             let names_index mut = read_16(bytes, base + 62)
 
@@ -167,23 +311,19 @@ namespace Link is
                 names_index = read_32(bytes, table + 40)
             fi
 
-            let names = base + cast int(read_64(bytes, table + names_index * 64 + 24))
+            if read_16(bytes, base + 58) != 64 \/ count <= 0 \/ count > (base + size - table) / 64 then
+                throw _damaged("its table of sections goes past the end of the file")
+            fi
+
+            if names_index <= 0 \/ names_index >= count then
+                throw _damaged("it doesn't have names for its sections")
+            fi
+
+            let names = _read_section(table + names_index * 64, NAME.from(""))
 
             for i in 0..count do
                 let h = table + i * 64
-
-                let section = SECTION(
-                    self,
-                    read_name(bytes, names + read_32(bytes, h)),
-                    read_32(bytes, h + 4),
-                    cast int(read_64(bytes, h + 8)),
-                    base + cast int(read_64(bytes, h + 24)),
-                    cast int(read_64(bytes, h + 32)),
-                    read_32(bytes, h + 40),
-                    read_32(bytes, h + 44),
-                    cast int(read_64(bytes, h + 48)),
-                    cast int(read_64(bytes, h + 56))
-                )
+                let section = _read_section(h, if i == 0 then NAME.from("") else _name(names, read_32(bytes, h)) fi)
 
                 sections.add(section)
 
@@ -196,24 +336,127 @@ namespace Link is
 
             for section in sections do
                 if section.type == cast int(SECTION_TYPE.RELOCATIONS) then
-                    let target = sections[section.info]
+                    let target = _section(section.info, "a table of relocations")
+
+                    if target.relocation_count > 0 then
+                        throw _unsupported("{target.name} has two tables of relocations")
+                    fi
+
                     target.relocations = section.start
                     target.relocation_count = section.size / 24
+                elif section.type == cast int(SECTION_TYPE.RELOCATIONS_WITHOUT_ADDENDS) then
+                    throw _unsupported("{section.name} has relocations without addends")
                 fi
+            od
+        si
+
+        _read_section(h: int, name: NAME) -> SECTION is
+            let type = read_32(bytes, h + 4)
+            let flags = cast int(read_64(bytes, h + 8))
+            let length = read_64(bytes, h + 32)
+            let alignment = read_64(bytes, h + 48)
+            let entry_size = read_64(bytes, h + 56)
+            let is_empty = type == cast int(SECTION_TYPE.EMPTY) \/ type == 0
+
+            // The first section stands for no section, and its size can be the number of sections.
+            let start = _place(h + 24, if is_empty then 0L else length fi, "section {name}")
+
+            if length < 0L \/ length > long(int.max_value) then
+                throw _unsupported("section {name} is larger than 2 GB")
+            fi
+
+            if alignment < 0L \/ alignment > 0x4000_0000L \/ (alignment & (alignment - 1L)) != 0L then
+                throw _damaged("section {name} has an alignment of {alignment}")
+            fi
+
+            if entry_size < 0L \/ entry_size > long(int.max_value) then
+                throw _damaged("section {name} has entries of {entry_size} bytes")
+            fi
+
+            let section = SECTION(
+                self, name, type, flags, start, cast int(length),
+                read_32(bytes, h + 40), read_32(bytes, h + 44), cast int(alignment), cast int(entry_size)
+            )
+
+            _check_section(section)
+
+            return section
+        si
+
+        _check_section(section: SECTION) is
+            if section.flags & COMPRESSED != 0 then
+                throw _unsupported("section {section.name} is compressed")
+            fi
+
+            if !section.is_allocated then
+                return
+            fi
+
+            if section.flags & WRITABLE != 0 /\ section.flags & EXECUTABLE != 0 then
+                throw _unsupported("section {section.name} is both writable and executable")
+            fi
+
+            // Nothing would run the functions in these lists, which came before .init_array.
+            if section.size > 0 /\ (_old_lists |> any(n => section.name.starts_with(n))) then
+                throw _unsupported("it lists functions to run in {section.name}")
+            fi
+
+            if section.flags & MERGED != 0 /\ section.entry_size > 0 then
+                if section.is_empty \/ section.size % section.entry_size != 0 then
+                    throw _damaged("section {section.name} doesn't hold whole entries")
+                fi
+
+                if section.flags & STRINGS != 0 /\ section.size > 0 then
+                    for i in section.size - section.entry_size..section.size do
+                        if bytes[section.start + i] != 0ub then
+                            throw _damaged("the last string in section {section.name} doesn't end")
+                        fi
+                    od
+                fi
+            fi
+        si
+
+        _old_lists: ARRAY[NAME] => [NAME.from(".ctors"), NAME.from(".dtors")]
+
+        // Every relocation has a symbol, and changes bytes that its section holds.
+        _check_relocations() is
+            for section in sections do
+                for i in 0..section.relocation_count do
+                    let at = section.relocations + i * 24
+                    let offset = read_64(bytes, at)
+                    let type = read_32(bytes, at + 8)
+                    let symbol = read_32(bytes, at + 12)
+
+                    if symbol < 0 \/ symbol >= symbols.count then
+                        throw _damaged("a relocation in {section.name} refers to symbol {symbol}, and there are {symbols.count}")
+                    fi
+
+                    // A type that isn't supported is an error only if the section is kept.
+                    let width = relocation_width(type)
+
+                    if width >= 0 /\ (offset < 0L \/ offset > long(section.size) - long(width) \/ section.is_empty) then
+                        throw _damaged("a relocation is outside section {section.name}")
+                    fi
+                od
             od
         si
 
         _drop_duplicate_groups(linker: LINKER) is
             for group in sections do
                 // Only a group marked COMDAT is one of several copies.
-                if group.type == cast int(SECTION_TYPE.GROUP) /\ read_32(bytes, group.start) == 1 then
-                    let symbols = sections[group.link]
+                if group.type == cast int(SECTION_TYPE.GROUP) /\ group.size >= 4 /\ read_32(bytes, group.start) == 1 then
+                    let symbols = _section(group.link, "a group")
+
+                    if group.info < 0 \/ group.info >= symbols.size / 24 then
+                        throw _damaged("a group doesn't have a name")
+                    fi
+
                     let entry = symbols.start + group.info * 24
-                    let name = read_name(bytes, sections[symbols.link].start + read_32(bytes, entry))
+                    let name = _name(_section(symbols.link, "the table of symbols"), read_32(bytes, entry))
 
                     if !linker.groups.add(name) then
                         for i in 1..group.size / 4 do
-                            sections[read_32(bytes, group.start + i * 4)].is_duplicate = true
+                            _section(read_32(bytes, group.start + i * 4), "a group").is_duplicate = true
                         od
                     fi
                 fi
@@ -227,7 +470,7 @@ namespace Link is
                 return
             fi
 
-            let names = sections[table.link].start
+            let names = _section(table.link, "the table of symbols")
 
             for i in 0..table.size / 24 do
                 let at = table.start + i * 24
@@ -236,20 +479,36 @@ namespace Link is
                 let index mut = read_16(bytes, at + 6)
 
                 if index == 0xFFFF then
-                    index = read_32(bytes, _symbol_indices!.start + i * 4)
+                    let indices = _symbol_indices
+
+                    if !indices? \/ i >= indices.size / 4 then
+                        throw _damaged("the section of symbol {i} is missing")
+                    fi
+
+                    index = read_32(bytes, indices.start + i * 4)
                 elif index == 0xFFF2 then
-                    throw LINK_EXCEPTION("{path}: common symbols are not supported")
+                    throw _unsupported("{_name(names, read_32(bytes, at))} is a common symbol")
                 elif index == 0xFFF1 then
                     index = -1
                 fi
 
-                let name = read_name(bytes, names + read_32(bytes, at))
+                let name = _name(names, read_32(bytes, at))
 
                 if info & 15 == 10 then
-                    throw LINK_EXCEPTION("{path}: {name} is an indirect function, which is not supported")
+                    throw _unsupported("{name} is an indirect function")
                 fi
 
-                let section = if index > 0 then sections[index] else null fi
+                // Binding 10 is a global symbol that dynamic linking keeps one copy of.
+                if binding > 2 /\ binding != 10 then
+                    throw _unsupported("{name} has a binding of {binding}")
+                fi
+
+                let section = if index == 0 \/ index == -1 then null else _section(index, "symbol {name}") fi
+
+                if section? /\ (read_64(bytes, at + 8) < 0L \/ read_64(bytes, at + 8) > long(section.size)) then
+                    throw _damaged("{name} is outside section {section.name}")
+                fi
+
                 let is_defined = index != 0 /\ !(section?.is_duplicate ?? false)
 
                 if binding == 0 then

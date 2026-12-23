@@ -1,0 +1,267 @@
+use default
+
+use Collections.LIST
+
+// Whether linking fails with a message that names the file and says why.
+is_refused(object: OBJECT_BUILDER, reason: string) -> bool => is_refused(object.bytes(), reason)
+
+is_refused(bytes: ARRAY[ubyte], reason: string) -> bool is
+    let message = failure([bytes]) ?? "nothing"
+
+    if !message.contains(reason) \/ !message.contains("a.o") then
+        write_line("expected {reason}, got {message}")
+        return false
+    fi
+
+    return true
+si
+
+bytes_of(text: string) -> ARRAY[ubyte] => Text.Encoding.utf8.get_bytes(text)
+
+// A copy with one 16-bit field of the header changed.
+with_header(at: int, value: int) -> ARRAY[ubyte] is
+    let bytes = exit_with(0).bytes() |> LIST()
+    bytes[at] = cast ubyte(value & 0xFF)
+    bytes[at + 1] = cast ubyte(value >> 8)
+    return bytes |> ARRAY()
+si
+
+@test()
+a_file_that_isnt_an_object() is
+    assert is_refused(bytes_of(""), "isn't an ELF object or an archive")
+    assert is_refused(bytes_of("#include <stdio.h>\nint main() \{\}\nand so on, for more than a header's length"), "isn't an ELF object or an archive")
+    assert is_refused([0x42`ub, 0x43`ub, 0xC0`ub, 0xDE`ub, 0ub, 0ub], "is LLVM bitcode")
+    assert is_refused(bytes_of("!<thin>\n"), "is a thin archive")
+si
+
+@test()
+an_elf_file_of_another_kind() is
+    assert is_refused(with_header(16, 2), "is an executable")
+    assert is_refused(with_header(16, 3), "is a shared library")
+    assert is_refused(with_header(18, 183), "is for another processor")
+    assert is_refused(with_header(4, 0x0101), "is for another processor")
+si
+
+@test()
+a_damaged_object() is
+    let whole = exit_with(0).bytes()
+
+    assert is_refused(whole |> take(whole.count - 1) |> ARRAY(), "goes past the end of the file")
+    assert is_refused(whole |> take(100) |> ARRAY(), "goes past the end of the file")
+    assert is_refused(with_header(60, 5000), "goes past the end of the file")
+    assert is_refused(with_header(62, 0), "doesn't have names")
+si
+
+@test()
+a_section_the_linker_cant_place() is
+    for (name, type, flags, reason) in [
+        (".both", 1, 7, "is both writable and executable"),
+        (".debug_info", 1, 0x800, "is compressed"),
+        (".ctors", 1, 3, "lists functions to run in .ctors"),
+        (".rel.text", 9, 0, "has relocations without addends"),
+        (".init_array.first", 14, 3, "doesn't end with a number")
+    ] do
+        let object = exit_with(0)
+        object.section(name, type, flags, [0, 0, 0, 0, 0, 0, 0, 0])
+        assert is_refused(object, reason)
+    od
+
+    let odd = exit_with(0)
+    odd.section(".rodata", 1, 2, [0]).alignment = 3L
+    assert is_refused(odd, "has an alignment of 3")
+si
+
+@test()
+a_section_that_isnt_loaded() is
+    let program = exit_with(0)
+    program.section(".notes", 1, 0, [0])
+    program.sections[0].relocate(1, 10, program.symbol("note", 0x11, 2, 0), 0)
+    assert is_refused(program, "the program uses section .notes, which isn't loaded")
+
+    let data = OBJECT_BUILDER()
+    data.section(".data", 1, 3, [0])
+    data.global("_start", 1, 0)
+    assert failure([data.bytes()])! =~ "_start isn't in a section that can be executed"
+si
+
+@test()
+strings_that_dont_end() is
+    let object = exit_with(0)
+    object.section(".rodata.str1.1", 1, 0x32, [65, 66]).entry_size = 1L
+    assert is_refused(object, "doesn't end")
+si
+
+@test()
+sections_of_one_name_with_different_flags() is
+    let program = exit_with(0)
+    let code = program.sections[0]
+    program.section(".custom", 1, 2, [1])
+    program.section(".custom", 1, 3, [2])
+    code.contents.add_range(repeat(0ub, 8))
+    code.relocate(12, 2, program.symbol("first", 0x11, 2, 0), 0)
+    code.relocate(16, 2, program.symbol("second", 0x11, 3, 0), 0)
+    assert is_refused(program, "has different flags")
+si
+
+@test()
+a_symbol_the_linker_cant_use() is
+    for (info, section, value, reason) in [
+        (0x11, 0xFFF2, 0, "is a common symbol"),
+        (0x1A, 1, 0, "is an indirect function"),
+        (0xD1, 1, 0, "has a binding of 13"),
+        (0x11, 50, 0, "refers to section 50"),
+        (0x11, 1, 1000, "is outside section .text")
+    ] do
+        let object = exit_with(0)
+        object.symbol("odd", info, section, value)
+        assert is_refused(object, reason)
+    od
+si
+
+@test()
+symbols_that_are_missing_or_repeated() is
+    let program = exit_with(0)
+    program.sections[0].relocate(1, 10, program.undefined("missing"), 0)
+
+    assert failure([program.bytes()])! =~ "undefined: missing"
+    assert failure([exit_with(0).bytes(), exit_with(1).bytes()])! =~ "_start is defined twice, the second time in b.o"
+
+    let empty = OBJECT_BUILDER()
+    empty.code([0xC3])
+    assert failure([empty.bytes()])! =~ "nothing defines _start"
+si
+
+@test()
+a_relocation_the_linker_cant_apply() is
+    for (offset, type, symbol, reason) in [
+        (1, 19, 1, "relocation type 19 is not supported"),
+        (1, 10, 9, "refers to symbol 9"),
+        (10, 10, 1, "is outside section .text"),
+        (1, 23, 1, "is used as a thread-local variable, and isn't one"),
+        (-1, 10, 1, "is outside section .text")
+    ] do
+        let program = exit_with(0)
+        program.sections[0].relocate(offset, type, symbol, 0)
+        assert is_refused(program, reason)
+    od
+si
+
+@test()
+code_that_isnt_position_independent_above_2_gb() is
+    let program = exit_with(0)
+    program.sections[0].relocate(1, 11, 1, 0)
+
+    assert failure([program.bytes()]) == null
+    assert failure_at(0x80_0000_0000L, [program.bytes()])!.contains("_start doesn't fit in 32 bits")
+si
+
+@test()
+an_alignment_the_address_would_break() is
+    let program = exit_with(0)
+    program.sections[0].alignment = 0x20_0000L
+
+    assert failure_at(0x40_0000L, [program.bytes()]) == null
+    assert failure_at(0x1_0000L, [program.bytes()])!.contains("is aligned to 2097152 bytes")
+si
+
+@test()
+a_program_that_is_too_large() is
+    let program = exit_with(0)
+    let code = program.sections[0]
+    code.contents.add_range(repeat(0ub, 8))
+
+    for i in [0, 1] do
+        let zeros = program.section(".bss.{i}", 8, 3, [])
+        zeros.empty_size = 0x7000_0000
+        code.relocate(12 + i * 4, 2, program.symbol("zeros{i}", 0x11, 2 + i, 0), 0)
+    od
+
+    assert failure([program.bytes()])! =~ "the program is larger than 2 GB"
+si
+
+@test()
+a_damaged_unwind_table() is
+    let header = [16, 0, 0, 0, 0, 0, 0, 0, 1, 0x7A, 0x52, 0, 1, 0x78, 16, 1, 0x1B, 0, 0, 0]
+    let frame = [12, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 12, 0, 0, 0]
+
+    let whole = exit_with(3)
+    whole.section(".eh_frame", 1, 2, header ++ frame |> ARRAY()).relocate(28, 2, 1, 0)
+    assert status_of([whole.bytes()]) == 3
+
+    for (contents, relocation, reason) in [
+        (header ++ [200, 0, 0, 0, 24, 0, 0, 0] |> ARRAY(), 0, "goes past the end of the unwind table"),
+        (header ++ [12, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 12, 0, 0, 0] |> ARRAY(), 28, "doesn't have a header"),
+        (header ++ frame |> ARRAY(), 0, "doesn't name its function"),
+        ((header |> map(b => if b == 0x1B then 0x1C else b fi)) ++ frame |> ARRAY(), 28, "in a form that is not supported"),
+        ([-1, -1, -1, -1, 0, 0, 0, 0], 0, "64-bit unwind records")
+    ] do
+        let object = exit_with(0)
+        let table = object.section(".eh_frame", 1, 2, contents)
+
+        if relocation > 0 then
+            table.relocate(relocation, 2, 1, 0)
+        fi
+
+        assert is_refused(object, reason)
+    od
+si
+
+@test()
+a_damaged_archive() is
+    let program = OBJECT_BUILDER()
+    let code = program.code([0xE8, 0, 0, 0, 0])
+    program.global("_start", 1, 0)
+    code.relocate(1, 4, program.undefined("other"), -4)
+
+    let other = OBJECT_BUILDER()
+    other.code([0xC3])
+    other.global("other", 1, 0)
+
+    let whole = archive_of([other.bytes()], [("other", 0)])
+
+    assert failure([program.bytes(), whole]) == null
+    assert failure([program.bytes(), whole |> take(whole.count - 10) |> ARRAY()])!.contains("goes past the end of the file")
+    assert failure([program.bytes(), whole |> take(72) |> ARRAY()])!.contains("b.o is damaged")
+    assert failure([program.bytes(), whole |> take(60) |> ARRAY()])!.contains("doesn't have an index")
+
+    let named = archive_of([bytes_of("not an object")], [("other", 0)])
+    assert failure([program.bytes(), named])! =~ "b.o(member0.o) isn't an ELF object or an archive"
+si
+
+@test()
+damage_anywhere_is_refused_or_harmless() is
+    // Every byte of an object in turn, set to each of three values: linking either
+    // succeeds or fails with a message, and never fails in another way.
+    let program = OBJECT_BUILDER()
+    let code = program.code([0x0F, 0xB6, 0x3D, 0, 0, 0, 0] ++ EXIT |> ARRAY())
+    let strings = program.section(".rodata.str1.1", 1, 0x32, [65, 0, 66, 0])
+    strings.entry_size = 1L
+    program.section(".eh_frame", 1, 2, [16, 0, 0, 0, 0, 0, 0, 0, 1, 0x7A, 0x52, 0, 1, 0x78, 16, 1, 0x1B, 0, 0, 0, 12, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 12, 0, 0, 0]).relocate(28, 2, 1, 0)
+    program.global("_start", 1, 0)
+    code.relocate(3, 2, program.symbol("text", 0x11, 2, 2), -4)
+
+    let whole = program.bytes()
+    let changed = whole |> Collections.VECTOR(whole.count)
+    let refused mut = 0
+    let unexpected mut = 0
+
+    for i in 0..whole.count do
+        for value in [0, 0x7F, 0xFF] do
+            changed[i] = cast ubyte(value)
+
+            try
+                if failure([changed |> ARRAY()])? then
+                    refused = refused + 1
+                fi
+            catch e: Ghul.Exception
+                write_line("byte {i} set to {value}: {e}")
+                unexpected = unexpected + 1
+            yrt
+        od
+
+        changed[i] = whole[i]
+    od
+
+    assert unexpected == 0
+    assert refused > 100
+si

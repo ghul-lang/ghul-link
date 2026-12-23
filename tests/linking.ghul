@@ -1,0 +1,47 @@
+use default
+
+/// Links objects and archives held in memory, named a.o, b.o and so on.
+link_all(base: long, inputs: ARRAY[ubyte][]) -> ARRAY[ubyte] is
+    let linker = Link.LINKER(true, false, base)
+
+    for (at, input) in inputs |> index() do
+        linker.add("{char(int('a') + at)}.o", input)
+    od
+
+    return linker.finish()
+si
+
+/// The message that linking fails with, or null if it succeeds.
+failure(inputs: ARRAY[ubyte][]) -> string? => failure_at(long(Link.BASE), inputs)
+
+failure_at(base: long, inputs: ARRAY[ubyte][]) -> string? =>
+    Testing.caught[Link.LINK_EXCEPTION](() is link_all(base, inputs) si)?.message
+
+/// Links and runs a program, and returns its exit status.
+status_of(inputs: ARRAY[ubyte][]) -> int => status_at(long(Link.BASE), inputs)
+
+status_at(base: long, inputs: ARRAY[ubyte][]) -> int is
+    let path = IO.Path.combine(IO.Path.get_temp_path(), "ghul-link-test-{Ghul.Random().next()}")
+
+    IO.File.write_all_bytes(path, link_all(base, inputs))
+    Link.set_mode(path, 0x1ED)
+
+    try
+        return Concurrency.run(() -> Concurrency.Future[int] is
+            return (await Process.run(path, []))!.exit_code
+        si)
+    finally
+        IO.File.delete(path)
+    yrt
+si
+
+// Machine code to end the process with the status that is in edi.
+EXIT: int[] => [0xB8, 60, 0, 0, 0, 0x0F, 0x05]
+
+/// A program that ends with a status of its own.
+exit_with(status: int) -> OBJECT_BUILDER is
+    let result = OBJECT_BUILDER()
+    result.code([0xBF, status, 0, 0, 0] ++ EXIT |> ARRAY())
+    result.global("_start", 1, 0)
+    return result
+si

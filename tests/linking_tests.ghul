@@ -1,0 +1,126 @@
+use default
+
+@test()
+a_program_runs() is
+    assert status_of([exit_with(42).bytes()]) == 42
+si
+
+@test()
+a_program_runs_at_a_chosen_address() is
+    for base in [0x1_0000L, 0x4000_0000L, 0x80_0000_0000L, 0x7000_0000_0000L] do
+        let bytes = link_all(base, [exit_with(7).bytes()])
+        let entry = Link.read_64(bytes, 24)
+
+        assert entry > base /\ entry < base + 0x1_0000L
+        assert status_at(base, [exit_with(7).bytes()]) == 7
+    od
+si
+
+@test()
+a_call_reaches_another_object() is
+    let caller = OBJECT_BUILDER()
+    let code = caller.code([0xE8, 0, 0, 0, 0] ++ EXIT |> ARRAY())
+    caller.global("_start", 1, 0)
+    code.relocate(1, 4, caller.undefined("status"), -4)
+
+    let callee = OBJECT_BUILDER()
+    callee.code([0xBF, 9, 0, 0, 0, 0xC3])
+    callee.global("status", 1, 0)
+
+    assert status_of([caller.bytes(), callee.bytes()]) == 9
+si
+
+@test()
+an_archive_member_is_linked_only_if_something_needs_it() is
+    let caller = OBJECT_BUILDER()
+    let code = caller.code([0xE8, 0, 0, 0, 0] ++ EXIT |> ARRAY())
+    caller.global("_start", 1, 0)
+    code.relocate(1, 4, caller.undefined("wanted"), -4)
+
+    let wanted = OBJECT_BUILDER()
+    wanted.code([0xBF, 5, 0, 0, 0, 0xC3])
+    wanted.global("wanted", 1, 0)
+
+    let broken = [1, 2, 3, 4, 5, 6] |> map(b => cast ubyte(b)) |> ARRAY()
+    let archive = archive_of([broken, wanted.bytes()], [("unwanted", 0), ("wanted", 1)])
+
+    assert status_of([caller.bytes(), archive]) == 5
+    assert status_of([archive, caller.bytes()]) == 5
+si
+
+@test()
+data_and_zeros_are_where_the_code_expects() is
+    // The status is a byte of .data plus a byte of .bss, which starts as zero.
+    let program = OBJECT_BUILDER()
+    let code = program.code([0x0F, 0xB6, 0x3D, 0, 0, 0, 0, 0x40, 0x02, 0x3D, 0, 0, 0, 0] ++ EXIT |> ARRAY())
+    program.section(".data", 1, 3, [1, 2, 33])
+    let zeros = program.section(".bss", 8, 3, [])
+    zeros.empty_size = 100_000
+    program.global("_start", 1, 0)
+    code.relocate(3, 2, program.symbol("data", 0x11, 2, 2), -4)
+    code.relocate(10, 2, program.symbol("zeros", 0x11, 3, 99_999), -4)
+
+    assert status_of([program.bytes()]) == 33
+si
+
+@test()
+zeros_that_are_only_read_dont_move_what_follows() is
+    // A read-only section of zeros sorts before .rodata, and both are in one segment.
+    let program = OBJECT_BUILDER()
+    let code = program.code([0x0F, 0xB6, 0x3D, 0, 0, 0, 0, 0x40, 0x02, 0x3D, 0, 0, 0, 0] ++ EXIT |> ARRAY())
+    let zeros = program.section(".empty", 8, 2, [])
+    zeros.empty_size = 5000
+    program.section(".rodata", 1, 2, [21])
+    program.global("_start", 1, 0)
+    code.relocate(3, 2, program.symbol("zeros", 0x11, 2, 4999), -4)
+    code.relocate(10, 2, program.symbol("constant", 0x11, 3, 0), -4)
+
+    assert status_of([program.bytes()]) == 21
+si
+
+@test()
+zeros_and_contents_share_a_section() is
+    let program = OBJECT_BUILDER()
+    let code = program.code([0x0F, 0xB6, 0x3D, 0, 0, 0, 0, 0x40, 0x02, 0x3D, 0, 0, 0, 0] ++ EXIT |> ARRAY())
+    let zeros = program.section(".data.zeros", 8, 3, [])
+    zeros.empty_size = 5000
+    program.section(".data.one", 1, 3, [17])
+    program.global("_start", 1, 0)
+    code.relocate(3, 2, program.symbol("zeros", 0x11, 2, 4999), -4)
+    code.relocate(10, 2, program.symbol("one", 0x11, 3, 0), -4)
+
+    assert status_of([program.bytes()]) == 17
+si
+
+@test()
+an_unsigned_address_above_2_gb_fits() is
+    // mov edi, offset _start; shr edi, 31; exit
+    let program = OBJECT_BUILDER()
+    let code = program.code([0xBF, 0, 0, 0, 0, 0xC1, 0xEF, 31] ++ EXIT |> ARRAY())
+    code.relocate(1, 10, program.global("_start", 1, 0), 0)
+
+    assert status_at(0x9000_0000L, [program.bytes()]) == 1
+    assert failure_at(0x1_0000_0000L, [program.bytes()])! |> contains_text("doesn't fit in 32 bits")
+si
+
+@test()
+a_weak_symbol_gives_way_to_a_strong_one() is
+    let caller = OBJECT_BUILDER()
+    let code = caller.code([0xE8, 0, 0, 0, 0] ++ EXIT |> ARRAY())
+    caller.global("_start", 1, 0)
+    code.relocate(1, 4, caller.undefined("status"), -4)
+
+    let weak = OBJECT_BUILDER()
+    weak.code([0xBF, 1, 0, 0, 0, 0xC3])
+    weak.symbol("status", 0x22, 1, 0)
+
+    let strong = OBJECT_BUILDER()
+    strong.code([0xBF, 2, 0, 0, 0, 0xC3])
+    strong.global("status", 1, 0)
+
+    assert status_of([caller.bytes(), weak.bytes(), strong.bytes()]) == 2
+    assert status_of([caller.bytes(), strong.bytes(), weak.bytes()]) == 2
+    assert status_of([caller.bytes(), weak.bytes()]) == 1
+si
+
+contains_text(text: string, part: string) -> bool => text.contains(part)

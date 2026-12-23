@@ -6,6 +6,7 @@ namespace Link is
 
     /// A section of the executable, made from the input sections of its name.
     class OUTPUT_SECTION(name: string, type: int, flags: int) is
+        type: int
         sections: LIST[SECTION]
 
         alignment: int public
@@ -18,10 +19,29 @@ namespace Link is
 
         is_empty: bool => type == cast int(SECTION_TYPE.EMPTY)
 
+        /// Puts an input section in this one. All of them must have the same permissions.
         add(section: SECTION) is
+            let kept = WRITABLE | ALLOCATED | EXECUTABLE | THREAD_LOCAL
+
+            if section.flags & kept != flags then
+                throw LINK_EXCEPTION("{section.input.path}: section {section.name} has different flags from the same section in {sections[0].input.path}")
+            fi
+
             section.output = self
             sections.add(section)
             alignment = max(alignment, section.alignment)
+        si
+
+        /// Decides whether the file holds the section: it does unless every part is zeros
+        /// and the section is writable, since only those are placed after what is loaded.
+        settle_type() is
+            let has_contents = sections |> any(s => !s.is_empty)
+
+            if has_contents /\ is_empty then
+                type = (sections |> find(s => !s.is_empty))!.type
+            elif is_empty /\ flags & WRITABLE == 0 then
+                type = 1
+            fi
         si
 
         max(a: int, b: int) -> int static => if a > b then a else b fi
@@ -43,14 +63,14 @@ namespace Link is
                 else
                     next = align(next, section.alignment)
                     section.address = next
-                    next = next + section.size
+                    next = add_sizes(next, section.size)
                 fi
             od
 
             for merger in merged.values do
                 next = align(next, merger.alignment)
                 merger.address = next
-                next = next + merger.size
+                next = add_sizes(next, merger.size)
             od
 
             mergers = merged.values |> ARRAY()

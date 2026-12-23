@@ -1,0 +1,9 @@
+use default
+
+work(id: int) -> int is
+    let texts = 1::20000 |> map(i => "{id}-{i}") |> LIST()
+    return texts |> map(t => t.length) |> sum()
+si
+
+let threads = 1::4 |> map(i => Concurrency.Thread[int](() => work(i), 0)) |> LIST()
+write_line("{threads |> map(t => t.join()) |> join(" ")}")
