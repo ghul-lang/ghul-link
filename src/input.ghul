@@ -24,6 +24,8 @@ namespace Link is
     THREAD_LOCAL: int => 0x400
     RETAINED: int => 0x20_0000
 
+    DEBUG_PREFIX: NAME => NAME.from(".debug_")
+
     /// One section of an input object.
     class SECTION(input: OBJECT_FILE, name: NAME, type: int, flags: int, start: int, size: int, link: int, info: int, alignment: int, entry_size: int) is
         /// The section's relocations: where in the file they start, and how many there are.
@@ -43,6 +45,8 @@ namespace Link is
         frames: LIST[FRAME]? public
 
         is_allocated: bool => flags & ALLOCATED != 0
+
+        is_debugging: bool => !is_allocated /\ type == 1 /\ name.starts_with(DEBUG_PREFIX)
 
         add_frame(frame: FRAME) is
             if !frames? then

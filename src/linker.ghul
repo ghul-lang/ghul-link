@@ -282,7 +282,10 @@ namespace Link is
         _lay_out() is
             for object in _objects do
                 for section in object.sections do
-                    if section.is_live /\ section.is_allocated /\ section.type != cast int(SECTION_TYPE.NOTE) then
+                    if section.is_debugging /\ !section.is_duplicate then
+                        section.is_live = true
+                        _output(section.name.to_string(), section.type, section.flags).add(section)
+                    elif section.is_live /\ section.is_allocated /\ section.type != cast int(SECTION_TYPE.NOTE) then
                         _output(_output_name(section), section.type, section.flags).add(section)
                         _unwind.add(section)
                     fi
@@ -319,7 +322,7 @@ namespace Link is
             let offset mut = address - BASE
             let group mut = 0
 
-            for output in _outputs do
+            for output in _outputs |> filter(o => !o.is_debugging) do
                 let next_group = output_rank(output) / 10
 
                 if next_group != group then
@@ -349,6 +352,14 @@ namespace Link is
             od
 
             _last_address = address
+
+            // What only a debugger reads isn't loaded, so it has no address.
+            for output in _outputs |> filter(o => o.is_debugging) do
+                offset = align(offset, output.alignment)
+                output.place(0, offset)
+                offset = offset + output.size
+            od
+
             _file_end = offset
 
             _thread_end = align(_thread_end, _thread_alignment)
@@ -587,7 +598,10 @@ namespace Link is
                 // An addend to a section's own symbol says which part of the
                 // section is meant, and merging moves the parts.
                 let target =
-                    if symbol.type == 3 /\ symbol.section?.pieces? then
+                    if symbol.section? /\ !symbol.section.is_live then
+                        // Only debugging information refers to what was dropped.
+                        0L
+                    elif symbol.type == 3 /\ symbol.section?.pieces? then
                         long(symbol.section!.address_of(cast int(symbol.value + addend)))
                     else
                         long(symbol.output_address) + addend
@@ -624,7 +638,9 @@ namespace Link is
 
     // The order in the file. The tens digit is the segment.
     output_rank(output: OUTPUT_SECTION) -> int is
-        if output.flags & EXECUTABLE != 0 then
+        if output.is_debugging then
+            return 90
+        elif output.flags & EXECUTABLE != 0 then
             return if output.name =~ ".text" then 10 else 11 fi
         elif output.flags & WRITABLE == 0 then
             return if output.name =~ ".eh_frame_hdr" then 1 elif output.name =~ ".eh_frame" then 2 else 0 fi
