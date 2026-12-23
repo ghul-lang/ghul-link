@@ -70,6 +70,9 @@ namespace Link is
         is_weak: bool public
         is_local: bool public
 
+        /// Whether the linker gave it the address of the edge of a section.
+        is_edge: bool public
+
         /// Whether something needs a definition, as a weak reference doesn't.
         is_required: bool public
 

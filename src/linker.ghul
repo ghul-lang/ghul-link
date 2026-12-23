@@ -7,11 +7,15 @@ namespace Link is
 
     use IO.Std.write_line
 
+    // Where the executable is laid out, and where it is loaded if nothing else is asked for.
     BASE: int => 0x20_0000
     PAGE: int => 4096
 
     /// Links objects and archives into a static x86-64 Linux executable.
-    class LINKER(merge: bool, show_times: bool) is
+    ///
+    /// - base: the address it is loaded at, a multiple of 4096. Code that isn't
+    ///   position independent needs one in the first 2 GB
+    class LINKER(merge: bool, show_times: bool, base: long) is
         groups: SET[NAME]
         image: IMAGE
 
@@ -30,6 +34,14 @@ namespace Link is
         _thread_end: int
 
         _clock: Time.Stopwatch
+
+        // How far from where it is laid out the executable is loaded.
+        _shift: long => base - long(BASE)
+
+        // Where a symbol is once loaded. One that has no section, such as a weak one that
+        // nothing defines, is a number and doesn't move.
+        _loaded_address(symbol: SYMBOL) -> long =>
+            long(symbol.output_address) + (if symbol.section? \/ symbol.is_edge then _shift else 0L fi)
 
         link(paths: Collections.Iterable[string], output: string) is
             for path in paths do
@@ -133,6 +145,7 @@ namespace Link is
 
                 if _symbols.try_get_value(NAME.from(name), symbol ref) /\ !symbol.is_defined then
                     symbol.is_defined = true
+                    symbol.is_edge = true
                     _edges.add((name, (s: SYMBOL) is s.value = long(find()); si))
                 fi
             si
@@ -141,7 +154,8 @@ namespace Link is
                 ("__preinit_array", ".preinit_array"),
                 ("__init_array", ".init_array"),
                 ("__fini_array", ".fini_array"),
-                ("__ghul_faultmaps", ".llvm_faultmaps")
+                ("__ghul_faultmaps", ".llvm_faultmaps"),
+                ("__eh_frame_hdr", ".eh_frame_hdr")
             ] do
                 edge("{name}_start", () => _start_of(section))
                 edge("{name}_end", () => _end_of(section))
@@ -432,7 +446,7 @@ namespace Link is
             let entry mut = _by_name[".got"].offset
 
             for (symbol, is_thread_offset) in _table_entries do
-                image.write_64(entry, long(if is_thread_offset then symbol.output_address - _thread_end else symbol.output_address fi))
+                image.write_64(entry, if is_thread_offset then long(symbol.output_address - _thread_end) else _loaded_address(symbol) fi)
                 entry = entry + 8
             od
 
@@ -441,12 +455,12 @@ namespace Link is
 
             for symbol in local_symbols |> cat(global_symbols) do
                 let output = symbol.section?.output
-                let value = if symbol.type == 6 then symbol.output_address - _thread_start else symbol.output_address fi
+                let value = if symbol.type == 6 then long(symbol.output_address - _thread_start) else _loaded_address(symbol) fi
 
                 image.write_32(at, _name_offsets[index])
                 image.write_8(at + 4, symbol.type | (if symbol.is_local then 0 elif symbol.is_weak then 0x20 else 0x10 fi))
                 image.write_16(at + 6, if output? then _outputs.index_of(output) + 1 else 0xFFF1 fi)
-                image.write_64(at + 8, long(value))
+                image.write_64(at + 8, value)
                 image.write_64(at + 16, symbol.size)
                 at = at + 24
                 index = index + 1
@@ -507,7 +521,7 @@ namespace Link is
             image.write_32(at, name)
             image.write_32(at + 4, type)
             image.write_64(at + 8, long(flags))
-            image.write_64(at + 16, long(address))
+            image.write_64(at + 16, if flags & ALLOCATED != 0 then long(address) + _shift else 0L fi)
             image.write_64(at + 24, long(offset))
             image.write_64(at + 32, long(size))
             image.write_32(at + 40, link)
@@ -524,7 +538,7 @@ namespace Link is
             image.write_16(16, 2)
             image.write_16(18, 62)
             image.write_32(20, 1)
-            image.write_64(24, long(symbol_named(NAME.from("_start")).output_address))
+            image.write_64(24, _loaded_address(symbol_named(NAME.from("_start"))))
             image.write_64(32, 64L)
             image.write_64(40, long(sections))
             image.write_16(52, 64)
@@ -569,8 +583,8 @@ namespace Link is
             image.write_32(at, type)
             image.write_32(at + 4, flags)
             image.write_64(at + 8, long(offset))
-            image.write_64(at + 16, long(address))
-            image.write_64(at + 24, long(address))
+            image.write_64(at + 16, long(address) + _shift)
+            image.write_64(at + 24, long(address) + _shift)
             image.write_64(at + 32, long(file_size))
             image.write_64(at + 40, long(size))
             image.write_64(at + 48, long(alignment))
@@ -595,13 +609,13 @@ namespace Link is
                         // Only debugging information refers to what was dropped.
                         0L
                     elif symbol.type == 3 /\ symbol.section?.pieces? then
-                        long(symbol.section!.address_of(cast int(symbol.value + addend)))
+                        long(symbol.section!.address_of(cast int(symbol.value + addend))) + _shift
                     else
-                        long(symbol.output_address) + addend
+                        _loaded_address(symbol) + addend
                     fi
 
                 let at = offset + from_start
-                let place = long(address + from_start)
+                let place = long(address + from_start) + _shift
 
                 case type
                 when 0 then
@@ -610,10 +624,10 @@ namespace Link is
                 when 2, 4 then _write_distance(at, target - place, input, symbol)
                 when 10, 11 then _write_distance(at, target, input, symbol)
                 when 9, 41, 42 then
-                    _write_distance(at, long(_by_name[".got"].address + symbol.address_entry * 8) + addend - place, input, symbol)
+                    _write_distance(at, long(_by_name[".got"].address + symbol.address_entry * 8) + _shift + addend - place, input, symbol)
                 when 22 then
-                    _write_distance(at, long(_by_name[".got"].address + symbol.thread_entry * 8) + addend - place, input, symbol)
-                when 23 then _write_distance(at, target - long(_thread_end), input, symbol)
+                    _write_distance(at, long(_by_name[".got"].address + symbol.thread_entry * 8) + _shift + addend - place, input, symbol)
+                when 23 then _write_distance(at, target - long(_thread_end) - _shift, input, symbol)
                 else
                     throw LINK_EXCEPTION("{input.path}: relocation type {type} is not supported")
                 esac
@@ -627,6 +641,31 @@ namespace Link is
 
             image.write_32(at, cast int(value))
         si
+    si
+
+    /// Reads the address of a page, in hexadecimal after 0x.
+    read_address(text: string) -> long is
+        let result mut = 0L
+
+        if !text.starts_with("0x") \/ text.length < 3 \/ text.length > 14 then
+            throw LINK_EXCEPTION("{text} isn't a hexadecimal address")
+        fi
+
+        for i in 2..text.length do
+            let digit = "0123456789abcdef".index_of(text[i])
+
+            if digit < 0 then
+                throw LINK_EXCEPTION("{text} isn't a hexadecimal address")
+            fi
+
+            result = result * 16L + long(digit)
+        od
+
+        if result % long(PAGE) != 0L then
+            throw LINK_EXCEPTION("{text} isn't a multiple of {PAGE}")
+        fi
+
+        return result
     si
 
     // The order in the file. The tens digit is the segment.

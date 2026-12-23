@@ -1,11 +1,22 @@
 use IO.Std.write_line
 use Ghul.Pipes
 
-// usage: ghul-link [--no-merge] [--times] -o <output> <object or archive>...
+// usage: ghul-link [--no-merge] [--times] [--base <address>] -o <output> <object or archive>...
 entry(args: string[]) -> int is
+    try
+        return link(args)
+    catch e: Link.LINK_EXCEPTION
+        write_line("ghul-link: {e.message}")
+        return 1
+    yrt
+si
+
+link(args: string[]) -> int is
     let inputs = Collections.LIST[string]()
     let output mut = "a.out"
     let is_output mut = false
+    let base mut = long(Link.BASE)
+    let is_base mut = false
     let merge mut = true
     let times mut = false
 
@@ -13,6 +24,11 @@ entry(args: string[]) -> int is
         if is_output then
             output = arg
             is_output = false
+        elif is_base then
+            base = Link.read_address(arg)
+            is_base = false
+        elif arg =~ "--base" then
+            is_base = true
         elif arg =~ "-o" then
             is_output = true
         elif arg =~ "--no-merge" then
@@ -24,11 +40,7 @@ entry(args: string[]) -> int is
         fi
     od
 
-    try
-        Link.LINKER(merge, times).link(inputs, output)
-        return 0
-    catch e: Link.LINK_EXCEPTION
-        write_line("ghul-link: {e.message}")
-        return 1
-    yrt
+    Link.LINKER(merge, times, base).link(inputs, output)
+
+    return 0
 si
