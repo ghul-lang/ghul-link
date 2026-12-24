@@ -68,6 +68,7 @@ jobs:
       run: |
         ghul build --target native
         ghul build --target dotnet
+        ghul build --target wasm
 
     - name: Run the tests
       working-directory: tests

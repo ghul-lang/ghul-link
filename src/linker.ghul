@@ -855,6 +855,11 @@ namespace Link is
         fi
     si
 
+    // Sets a file's permissions, and gives 0 if it did. A wasm program can't.
+    @IF.not.wasm()
     @extern("libc", "chmod")
     set_mode(path: string, mode: int) -> int
+
+    @IF.wasm()
+    set_mode(path: string, mode: int) -> int => -1
 si

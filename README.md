@@ -77,6 +77,9 @@ yrt
 To link objects that are in memory, call `linker.add(name, bytes)` for each object or archive, then
 `linker.finish()`, which returns the executable's bytes. Make a new `LINKER` for each executable.
 
+A WebAssembly program can use `add` and `finish`. `link` throws `LinkException` there after it writes the file,
+because it can't make the file executable.
+
 ## what it doesn't support
 
 - shared libraries, position-independent executables, linker scripts and other processors
