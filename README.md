@@ -36,7 +36,10 @@ You can give archives in any order, because the linker searches them as one grou
 The linker leaves out sections that the program can't reach. It defines these symbols if the program refers to
 them: `__ehdr_start`, `etext`, `edata`, `end`, `__bss_start`, `_GLOBAL_OFFSET_TABLE_`, and the start and end of
 `.preinit_array`, `.init_array`, `.fini_array` and `.eh_frame_hdr`. `__eh_frame_hdr_start` is the address of the
-unwind table's index, for a program with its own unwinder.
+unwind table's index, for a program with its own unwinder. `etext` is the end of the program's last section of code.
+
+If a section's name is a C identifier, such as `my_table`, the linker also defines `__start_my_table` and
+`__stop_my_table`, the start and end of that section.
 
 ## calling it from a program
 

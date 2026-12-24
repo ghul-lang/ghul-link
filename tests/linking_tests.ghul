@@ -138,4 +138,44 @@ functions_that_run_first_keep_their_order() is
     assert 0..bytes.count - expected.count |> any(at => 0..expected.count |> all(i => int(bytes[at + i]) == expected[i]))
 si
 
+/// A program that ends with the distance from `from` to `to`, and that has two functions
+/// in a section of their own, 5 and 6 bytes long.
+distance(from: string, to: string) -> ARRAY[ubyte][] is
+    let program = OBJECT_BUILDER()
+    let code = program.code([0xBF, 0, 0, 0, 0, 0x81, 0xEF, 0, 0, 0, 0, 0xB8, 0, 0, 0, 0, 0xB8, 0, 0, 0, 0] ++ EXIT |> ARRAY())
+    program.global("_start", 1, 0)
+    code.relocate(1, 10, program.undefined(to), 0)
+    code.relocate(7, 10, program.undefined(from), 0)
+    code.relocate(12, 10, program.undefined("first"), 0)
+    code.relocate(17, 10, program.undefined("second"), 0)
+
+    let first = OBJECT_BUILDER()
+    first.section("own_code", 1, 6, [0xB8, 1, 0, 0, 0])
+    first.global("first", 1, 0)
+
+    let second = OBJECT_BUILDER()
+    second.section("own_code", 1, 6, [0xB8, 2, 0, 0, 0, 0xC3])
+    second.global("second", 1, 0)
+
+    return [program.bytes(), first.bytes(), second.bytes()]
+si
+
+@test()
+a_section_named_as_an_identifier_has_a_start_and_a_stop() is
+    assert status_of(distance("first", "second")) == 5
+    assert status_of(distance("__start_own_code", "first")) == 0
+    assert status_of(distance("__start_own_code", "__stop_own_code")) == 11
+si
+
+@test()
+a_start_needs_a_section_of_that_name() is
+    assert failure(distance("__start_other", "first"))! |> contains_text("undefined: __start_other")
+si
+
+@test()
+etext_is_after_every_section_of_code() is
+    assert status_of(distance("first", "etext")) == 11
+    assert status_of(distance("first", "_etext")) == 11
+si
+
 contains_text(text: string, part: string) -> bool => text.contains(part)
