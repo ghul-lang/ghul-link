@@ -1,0 +1,19 @@
+use default
+
+class Node(value: int public, next: Node public);
+
+@no_allocate()
+sum(node: Node) -> int => node.value + node.next.value
+
+// Null, though its type doesn't allow for that.
+missing[T]() -> T => _[T]
+
+let last: Node = missing()
+write_line("{sum(Node(1, Node(2, last)))}")
+
+// Reading through null in sum stops the program with a backtrace, so nothing catches it.
+try
+    write_line("{sum(Node(1, last))}")
+catch e: Ghul.Exception
+    write_line("caught: {e.message}")
+yrt

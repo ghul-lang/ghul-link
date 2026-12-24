@@ -200,12 +200,17 @@ namespace Link is
                 edge("{name}_end", () => _end_of(section))
             od
 
+            for section in _sections_with_edges() do
+                edge("__start_{section}", () => _start_of(section))
+                edge("__stop_{section}", () => _end_of(section))
+            od
+
             edge("_GLOBAL_OFFSET_TABLE_", () => _start_of(".got"))
             edge("__ehdr_start", () => BASE)
             edge("__bss_start", () => _start_of(".bss"))
 
             for name in ["etext", "_etext"] do
-                edge(name, () => _end_of(".text"))
+                edge(name, () => _end_of_code())
             od
 
             for name in ["edata", "_edata"] do
@@ -218,6 +223,43 @@ namespace Link is
         si
 
         _last_address: int
+
+        // The names of the sections whose edges a C program can name: those that are C
+        // identifiers themselves.
+        _sections_with_edges() -> SET[string] is
+            let result = SET[string]()
+
+            for object in _objects do
+                for section in object.sections do
+                    if section.is_allocated /\ is_identifier(section.name) then
+                        result.add(section.name.to_string())
+                    fi
+                od
+            od
+
+            return result
+        si
+
+        is_identifier(name: NAME) -> bool static =>
+            name.length > 0 /\
+            !(char(name[0]) >= '0' /\ char(name[0]) <= '9') /\
+            0..name.length |> all(i => is_identifier_part(char(name[i])))
+
+        is_identifier_part(c: char) -> bool static =>
+            c == '_' \/ (c >= 'a' /\ c <= 'z') \/ (c >= 'A' /\ c <= 'Z') \/ (c >= '0' /\ c <= '9')
+
+        // The end of the last section that can be executed.
+        _end_of_code() -> int is
+            let result mut = BASE
+
+            for output in _outputs do
+                if output.flags & EXECUTABLE != 0 then
+                    result = Ghul.Math.max(result, output.address + output.size)
+                fi
+            od
+
+            return result
+        si
 
         _start_of(name: string) -> int => if _by_name.contains_key(name) then _by_name[name].address else BASE fi
 
