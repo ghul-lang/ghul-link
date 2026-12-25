@@ -77,6 +77,32 @@ yrt
 To link objects that are in memory, call `linker.add(name, bytes)` for each object or archive, then
 `linker.finish()`, which returns the executable's bytes. Make a new `LINKER` for each executable.
 
+To link code that a running program loads, such as a plugin, tell the linker what the program has already:
+
+```ghul
+let linker = Link.LINKER(true, 0x4000_0000L)
+
+linker.entry = "start_plugin"
+linker.keeps_everything = true
+linker.add("plugin.o", plugin)
+linker.define("write_text", write_text_address)
+
+let executable = linker.finish()
+
+for (name, address) in linker.definitions do
+    write_line("{name} is loaded at {address:X}")
+od
+```
+
+- `entry` is the function to start at, in place of `_start`.
+- `keeps_everything` keeps code and data that the entry doesn't reach.
+- `define` gives the address of something that is in memory already. You can't use it for a thread-local variable.
+- `definitions` has the names that the executable defines, so you can pass them to `define` for the next one.
+
+The linker makes an ordinary executable, for the address you choose. Your program has to load it there. Direct
+calls and references only reach addresses that are less than 2 GB away. Code compiled to go through the global
+offset table reaches any address.
+
 A WebAssembly program can use `add` and `finish`. `link` throws `LinkException` there after it writes the file,
 because it can't make the file executable.
 

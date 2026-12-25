@@ -178,4 +178,166 @@ etext_is_after_every_section_of_code() is
     assert status_of(distance("first", "_etext")) == 11
 si
 
+/// The executable that version 0.2.0 makes, for a link that uses neither an address outside
+/// it nor `keeps_everything`. A deliberate change to what the linker writes changes the digest.
+@test()
+an_ordinary_link_is_unchanged() is
+    let program = OBJECT_BUILDER()
+    let code = program.code([0x0F, 0xB6, 0x3D, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0] ++ EXIT |> ARRAY())
+    program.section(".data", 1, 3, [1, 2, 33])
+    program.section(".text.unused", 1, 6, [0xC3])
+    program.global("_start", 1, 0)
+    program.global("unused", 3, 0)
+    code.relocate(3, 2, program.symbol("data", 0x11, 2, 2), -4)
+    code.relocate(8, 4, program.undefined("status"), -4)
+
+    let status = OBJECT_BUILDER()
+    status.code([0xBF, 9, 0, 0, 0, 0xC3])
+    status.global("status", 1, 0)
+
+    let bytes = link_all(0x4000_0000L, [program.bytes(), archive_of([status.bytes()], [("status", 0)])])
+    let digest = bytes |> reduce(17L, (sum, b) => (sum * 31L + long(b)) % 1_000_000_007L)
+
+    assert bytes.count == 1272
+    assert digest == 924_481_085L
+si
+
 contains_text(text: string, part: string) -> bool => text.contains(part)
+
+/// Links code that ends the program with what `status` returns, with a function nothing
+/// refers to. `status` is at an address outside the executable.
+link_beside(base: long, status: long) -> Link.LINKER is
+    let caller = OBJECT_BUILDER()
+    let code = caller.code([0xE8, 0, 0, 0, 0] ++ EXIT |> ARRAY())
+    caller.global("start_here", 1, 0)
+    code.relocate(1, 4, caller.undefined("status"), -4)
+    caller.section(".text.unused", 1, 6, [0xC3])
+    caller.global("unused", 2, 0)
+
+    let linker = Link.LINKER(true, base)
+    linker.entry = "start_here"
+    linker.define("status", status)
+    linker.add("a.o", caller.bytes())
+    return linker
+si
+
+@test()
+a_call_reaches_an_address_outside_the_executable() is
+    let base = 0x80_0000_0000L
+
+    for status in [base - 0x1000L, base + 0x100_0000L] do
+        let linker = link_beside(base, status)
+        let bytes = linker.finish()
+        let entry = Link.read_64(bytes, 24)
+        let at = 0..bytes.count - 12 |> find(i => bytes[i] == 0xE8ub /\ bytes[i + 5] == 0xB8ub)
+
+        assert at?
+        assert entry + 5L + long(Link.read_32(bytes, at + 1)) == status
+    od
+si
+
+@test()
+an_address_outside_has_to_be_within_reach() is
+    let linker = link_beside(0x80_0000_0000L, 0x1000L)
+
+    assert Testing.caught[Link.LinkException](() is linker.finish() si)!.message |> contains_text("status is too far away: it was given the address 0x1000")
+si
+
+@test()
+a_call_through_the_table_reaches_any_address() is
+    let caller = OBJECT_BUILDER()
+    let code = caller.code([0xFF, 0x15, 0, 0, 0, 0] ++ EXIT |> ARRAY())
+    caller.global("_start", 1, 0)
+    code.relocate(2, 41, caller.undefined("status"), -4)
+
+    let linker = Link.LINKER(true, 0x80_0000_0000L)
+    linker.define("status", 0x1234_5678_9000L)
+    linker.add("a.o", caller.bytes())
+    let bytes = linker.finish()
+
+    let call = 0..bytes.count - 13 |> find(i => bytes[i] == 0xFFub /\ bytes[i + 1] == 0x15ub /\ bytes[i + 6] == 0xB8ub)
+    let entry = Link.read_64(bytes, 24)
+    let slot = entry + 6L + long(Link.read_32(bytes, call! + 2))
+
+    // The segment that holds the table says where it is in the file.
+    let segment = 0..int(Link.read_16(bytes, 56)) |>
+        map(i => 64 + i * 56) |>
+        find(at => Link.read_32(bytes, at) == 1 /\ slot >= Link.read_64(bytes, at + 16) /\ slot < Link.read_64(bytes, at + 16) + Link.read_64(bytes, at + 32))
+
+    assert Link.read_64(bytes, int(slot - Link.read_64(bytes, segment! + 16) + Link.read_64(bytes, segment + 8))) == 0x1234_5678_9000L
+si
+
+@test()
+the_last_address_given_for_a_name_is_used() is
+    let linker = link_beside(0x80_0000_0000L, 0x1000L)
+    linker.define("status", 0x80_0100_0000L)
+
+    // The first address is out of reach.
+    linker.finish()
+si
+
+@test()
+an_objects_own_definition_is_used_before_an_address_outside() is
+    let status = OBJECT_BUILDER()
+    status.code([0xBF, 9, 0, 0, 0, 0xC3])
+    status.global("status", 1, 0)
+
+    let linker = link_beside(long(Link.BASE), 0x1234_5678L)
+    linker.add("b.o", status.bytes())
+    linker.finish()
+
+    let found = linker.definitions |> find(d => d.name =~ "status")
+
+    assert found? /\ found.address != 0x1234_5678L
+si
+
+@test()
+an_address_outside_is_used_before_a_weak_definition() is
+    let status = OBJECT_BUILDER()
+    status.code([0xBF, 9, 0, 0, 0, 0xC3])
+    status.symbol("status", 0x22, 1, 0)
+
+    let linker = link_beside(long(Link.BASE), 0x1234_5678L)
+    linker.add("b.o", status.bytes())
+    linker.finish()
+
+    assert !(linker.definitions |> any(d => d.name =~ "status"))
+si
+
+@test()
+an_address_outside_cant_be_a_thread_local_variable() is
+    let caller = OBJECT_BUILDER()
+    let code = caller.code([0x64, 0x8B, 0x3C, 0x25, 0, 0, 0, 0] ++ EXIT |> ARRAY())
+    caller.global("_start", 1, 0)
+    code.relocate(4, 23, caller.symbol("status", 0x16, 0, 0), 0)
+
+    let linker = Link.LINKER(true, long(Link.BASE))
+    linker.define("status", 0x30_0000L)
+    linker.add("a.o", caller.bytes())
+
+    assert Testing.caught[Link.LinkException](() is linker.finish() si)!.message |> contains_text("thread-local")
+si
+
+@test()
+definitions_have_what_was_kept_and_not_what_was_given() is
+    let names = (linker: Link.LINKER) => linker.definitions |> map(d => d.name) |> join(" ")
+
+    let without = link_beside(long(Link.BASE), 0x30_0000L)
+    let bytes = without.finish()
+    assert names(without) =~ "start_here"
+    assert (without.definitions |> first())!.address == Link.read_64(bytes, 24)
+
+    let with_all = link_beside(long(Link.BASE), 0x30_0000L)
+    with_all.keeps_everything = true
+    with_all.finish()
+    assert names(with_all) =~ "start_here unused"
+si
+
+@test()
+the_entry_has_to_be_defined() is
+    let linker = Link.LINKER(true, long(Link.BASE))
+    linker.entry = "start_here"
+    linker.add("a.o", exit_with(1).bytes())
+
+    assert Testing.caught[Link.LinkException](() is linker.finish() si)!.message |> contains_text("nothing defines start_here")
+si

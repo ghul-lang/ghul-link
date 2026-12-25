@@ -22,6 +22,22 @@ namespace Link is
         /// in milliseconds.
         on_step: ((string, long) -> void)? public
 
+        /// The function the executable starts at. It is `_start` unless you set it.
+        entry: string public
+
+        /// Whether to keep everything in the objects, and not only what the entry reaches.
+        /// Set it for code that others find by name once it is loaded.
+        ///
+        /// The executable is laid out as it is without it, so an executable for a running program
+        /// to load needs three things kept in mind:
+        /// - `entry` isn't called with what the kernel gives a program at `_start`, unless the
+        ///   program that loads it does that. Nothing runs its `.init_array` either.
+        /// - `etext`, `end`, `__start_name` and the other edges are this executable's own, not
+        ///   those of the program that loads it, and `definitions` leaves them out.
+        /// - Its thread-local variables have a segment that the program that loads it has to give
+        ///   each thread. Link code without any if the program can't.
+        keeps_everything: bool public
+
         groups: SET[NAME]
         image: IMAGE
 
@@ -47,7 +63,11 @@ namespace Link is
         // Where a symbol is once loaded. One that has no section, such as a weak one that
         // nothing defines, is a number and doesn't move.
         _loaded_address(symbol: SYMBOL) -> long =>
-            long(symbol.output_address) + (if symbol.section? \/ symbol.is_edge then _shift else 0L fi)
+            if symbol.is_loaded then
+                symbol.value
+            else
+                long(symbol.output_address) + (if symbol.section? \/ symbol.is_edge then _shift else 0L fi)
+            fi
 
         /// Links files, and writes the executable once everything has succeeded.
         link(paths: Collections.Iterable[string], output: string) is
@@ -130,6 +150,30 @@ namespace Link is
 
             _read_wanted()
         si
+
+        /// Gives the address of something that will be in memory already when the executable
+        /// is loaded, such as a function of the program that loads it.
+        ///
+        /// It is used if no object defines the name, or if one that is added later has only
+        /// a weak definition. If you give the same name again, the new address replaces the old
+        /// one. It can't be a thread-local variable.
+        define(name: string, address: long) is
+            let symbol = symbol_named(NAME.from(name))
+
+            if !symbol.is_defined \/ symbol.is_loaded then
+                symbol.is_defined = true
+                symbol.is_weak = true
+                symbol.is_loaded = true
+                symbol.value = address
+            fi
+        si
+
+        /// The names other objects could refer to that the executable defines, each with the
+        /// address it is loaded at. It leaves out thread-local variables. Read it after `finish`.
+        definitions: Collections.Iterable[(name: string, address: long)] =>
+            _symbols.values |>
+                filter(s => _is_shown(s) /\ !s.is_edge /\ s.type != 6) |>
+                map(s => (name = s.name.to_string(), address = _loaded_address(s)))
 
         _add_object(object: OBJECT_FILE) is
             _objects.add(object)
@@ -279,20 +323,20 @@ namespace Link is
                         _unwind.read(section)
                     elif !section.is_allocated then
                         continue
-                    elif section.flags & RETAINED != 0 \/ (arrays |> any(t => t == section.type)) \/ (kept |> any(n => n =~ section.name)) then
+                    elif keeps_everything \/ section.flags & RETAINED != 0 \/ (arrays |> any(t => t == section.type)) \/ (kept |> any(n => n =~ section.name)) then
                         _reach(section)
                     fi
                 od
             od
 
-            let start = symbol_named(NAME.from("_start"))
+            let start = symbol_named(NAME.from(entry))
 
             if !start.is_defined then
-                throw LinkException("nothing defines _start")
+                throw LinkException("nothing defines {entry}")
             fi
 
             if (start.section?.flags ?? 0) & EXECUTABLE == 0 then
-                throw LinkException("_start isn't in a section that can be executed")
+                throw LinkException("{entry} isn't in a section that can be executed")
             fi
 
             _reach(start.section)
@@ -614,6 +658,7 @@ namespace Link is
                 throw LinkException("a program can't be loaded at {base}: the address must be a multiple of {PAGE}, and at most 0x7fff00000000")
             fi
 
+            entry = "_start"
             groups = SET[NAME]()
             image = IMAGE(0)
             _symbols = MAP[NAME, SYMBOL]()
@@ -639,6 +684,7 @@ namespace Link is
         // symbol, a file's name or an assembler's temporary label.
         _is_shown(symbol: SYMBOL) -> bool =>
             symbol.is_defined /\
+            !symbol.is_loaded /\
             symbol.name.length > 0 /\
             symbol.type != 3 /\
             symbol.type != 4 /\
@@ -666,7 +712,7 @@ namespace Link is
             image.write_16(16, 2)
             image.write_16(18, 62)
             image.write_32(20, 1)
-            image.write_64(24, _loaded_address(symbol_named(NAME.from("_start"))))
+            image.write_64(24, _loaded_address(symbol_named(NAME.from(entry))))
             image.write_64(32, 64L)
             image.write_64(40, long(sections))
             image.write_16(52, 64)
@@ -742,6 +788,10 @@ namespace Link is
                         _loaded_address(symbol) + addend
                     fi
 
+                if symbol.is_loaded /\ (type == 22 \/ type == 23) then
+                    throw LinkException("{input.path}: {symbol.name} is used as a thread-local variable, and was given an address")
+                fi
+
                 let at = offset + from_start
                 let place = long(address + from_start) + _shift
 
@@ -784,6 +834,10 @@ namespace Link is
 
         // Usually code that isn't position independent, loaded above 2 GB.
         _out_of_reach(input: OBJECT_FILE, symbol: SYMBOL) -> LinkException is
+            if symbol.is_loaded then
+                return LinkException("{input.path}: {symbol.name} is too far away: it was given the address 0x{symbol.value:X}")
+            fi
+
             let name = if symbol.type == 3 /\ symbol.section? then symbol.section.name else symbol.name fi
 
             return LinkException("{input.path}: the address of {name} doesn't fit in 32 bits: code loaded above 2 GB must be position independent")
