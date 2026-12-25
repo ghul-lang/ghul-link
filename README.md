@@ -99,8 +99,9 @@ od
 - `define` gives the address of something that is in memory already. You can't use it for a thread-local variable.
 - `definitions` has the names that the executable defines, so you can pass them to `define` for the next one.
 
-The linker makes an ordinary executable, for the address you choose. Your program has to load it there. Unless
-all of it is in the first 2 GB, the code can only refer to addresses that are less than 2 GB away.
+The linker makes an ordinary executable, for the address you choose. Your program has to load it there. Direct
+calls and references only reach addresses that are less than 2 GB away. Code compiled to go through the global
+offset table reaches any address.
 
 A WebAssembly program can use `add` and `finish`. `link` throws `LinkException` there after it writes the file,
 because it can't make the file executable.

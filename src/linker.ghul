@@ -155,11 +155,12 @@ namespace Link is
         /// is loaded, such as a function of the program that loads it.
         ///
         /// It is used if no object defines the name, or if one that is added later has only
-        /// a weak definition. It can't be a thread-local variable.
+        /// a weak definition. If you give the same name again, the new address replaces the old
+        /// one. It can't be a thread-local variable.
         define(name: string, address: long) is
             let symbol = symbol_named(NAME.from(name))
 
-            if !symbol.is_defined then
+            if !symbol.is_defined \/ symbol.is_loaded then
                 symbol.is_defined = true
                 symbol.is_weak = true
                 symbol.is_loaded = true
@@ -833,6 +834,10 @@ namespace Link is
 
         // Usually code that isn't position independent, loaded above 2 GB.
         _out_of_reach(input: OBJECT_FILE, symbol: SYMBOL) -> LinkException is
+            if symbol.is_loaded then
+                return LinkException("{input.path}: {symbol.name} is too far away: it was given the address 0x{symbol.value:X}")
+            fi
+
             let name = if symbol.type == 3 /\ symbol.section? then symbol.section.name else symbol.name fi
 
             return LinkException("{input.path}: the address of {name} doesn't fit in 32 bits: code loaded above 2 GB must be position independent")
