@@ -96,6 +96,9 @@ namespace Link is
         /// Whether the linker gave it the address of the edge of a section.
         is_edge: bool public
 
+        /// Whether it is outside the executable, and `value` is its address.
+        is_loaded: bool public
+
         /// Whether something needs a definition, as a weak reference doesn't.
         is_required: bool public
 
@@ -544,6 +547,7 @@ namespace Link is
 
         _define(symbol: SYMBOL, section: SECTION?, at: int, type: int, is_weak: bool) is
             symbol.is_defined = true
+            symbol.is_loaded = false
             symbol.is_weak = is_weak
             symbol.section = section
             symbol.type = type
